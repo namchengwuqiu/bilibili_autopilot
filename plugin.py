@@ -98,6 +98,7 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             self.ctx.send,
             self.engine.may_publish,
             self._compose_share,
+            remember_card=self._remember_group_card,
             compose_card=self._compose_card,
             read_card=self._read_group_card,
         )
@@ -334,6 +335,23 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         if response_error is not None:
             raise ModelResponseError(f"候选模型未返回有效正文：{response_error}；本次跳过，后续有限重查")
         raise ModelTimeoutError("候选模型均超时，本次跳过；自动运行保持开启，下轮继续")
+
+    async def _remember_group_card(self, stream: Dict[str, Any], message_id: str,
+                                   message: Dict[str, Any], text: str) -> None:
+        # 群消息已送达。上下文写入失败只记日志，避免改变发送状态或再次发群消息。
+        try:
+            sender = message.get("sender") or {}
+            user_id = str(sender.get("user_id") or stream["account_id"])
+            # 回复模型只接收真实聊天消息，保留 QQ 回读的消息编号和发送者。
+            result = await self.ctx.call_capability(
+                "maisaka.context.append", stream_id=stream["session_id"], message_id=message_id,
+                replyable=True, user_info={"user_id": user_id, "user_nickname": sender.get("nickname") or user_id},
+                segments=[{"type": "text", "data": text}], source_kind="guided_reply", timeout_ms=10000,
+            )
+            if not result["success"]:
+                self.ctx.logger.warning("B站群分享未同步到上下文（%s）：%s", message_id, result.get("error"))
+        except Exception as exc:
+            self.ctx.logger.warning("B站群分享未同步到上下文（%s）：%s", message_id, type(exc).__name__)
 
     async def _read_group_card(self, group_id: str, message_id: str) -> Any:
         # 按真实消息 ID 从群历史回读；SnowLuma 会先向 QQ 拉取该条群消息。

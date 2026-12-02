@@ -72,11 +72,13 @@ class VideoSharer:
                  chat: Any, send: Any, can_send: Callable[[], bool],
                  compose: Callable[[str, VideoItem, AutopilotConfig], Awaitable[str]],
                  clock: Callable[[], float] = time.time,
+                 *, remember_card: Callable[[Dict[str, Any], str, Dict[str, Any], str], Awaitable[None]],
                  compose_card: Optional[Callable[[VideoItem], Awaitable[str]]] = None,
                  read_card: Optional[Callable[[str, str], Awaitable[Any]]] = None):
         self.store, self.get_config, self.chat, self.send = store, get_config, chat, send
         self.can_send, self.clock = can_send, clock
         self.compose = compose
+        self.remember_card = remember_card
         self.compose_card = compose_card
         self.read_card = read_card
 
@@ -170,6 +172,9 @@ class VideoSharer:
                         card_sent = True
                         post_started = False
                         await asyncio.to_thread(self.store.mark_share_card_sent, uid, item.bvid, group_id, message_id)
+                        # QQ 卡片的 JSON 在模型输入里没有可读正文，仅同步已核对的卡片。
+                        await self.remember_card(stream, message_id, message,
+                                                 f"[B站小程序] {item.title}\n{video_url}")
                         # 卡片确认后再次检查暂停和配置，再发送已通过复核的感想。
                         if not self.can_send() or self.get_config() != cfg:
                             status, detail = "partial", f"{card_label}已发送；发送分享感想前已暂停或配置发生变化，不会自动重发"
@@ -177,7 +182,8 @@ class VideoSharer:
                             phase = "分享感想发送"
                             post_started = True
                             result = await asyncio.wait_for(
-                                self.send.text(intro, stream["session_id"], return_details=True), timeout=20)
+                                self.send.text(intro, stream["session_id"], return_details=True,
+                                               sync_to_maisaka_history=True, maisaka_source_kind="guided_reply"), timeout=20)
                             status, intro_id = send_outcome(result)
                             if status == "sent":
                                 message_id = intro_id
@@ -189,7 +195,9 @@ class VideoSharer:
                 else:
                     text = f"{intro}\n{video_url}"
                     post_started = True
-                    result = await asyncio.wait_for(self.send.text(text, stream["session_id"], return_details=True), timeout=20)
+                    result = await asyncio.wait_for(
+                        self.send.text(text, stream["session_id"], return_details=True,
+                                       sync_to_maisaka_history=True, maisaka_source_kind="guided_reply"), timeout=20)
                     if result is True or (isinstance(result, dict) and result.get("sent") is True):
                         status, detail = "sent", f"分享文案：{intro}"
                         message_id = str(result.get("message_id") or "") if isinstance(result, dict) else ""

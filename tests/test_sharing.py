@@ -42,8 +42,9 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         self.send.text.return_value = {"sent": True, "message_id": "msg-1"}
         self.allowed = True
         self.compose = AsyncMock(return_value=INTRO)
+        self.remember = AsyncMock()
         self.sharer = VideoSharer(self.store, lambda: self.cfg, self.chat, self.send, lambda: self.allowed,
-                                  self.compose, lambda: 1000)
+                                  self.compose, lambda: 1000, remember_card=self.remember)
 
     def comment_sent(self, status="sent"):
         self.assertEqual(self.store.reserve("1", ITEM.bvid, "测试原评论", 900, 0, 20, 0, .88), "reserved")
@@ -88,10 +89,14 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         self.compose.side_effect = compose
         self.assertIn("已分享至群聊", await self.sharer.share("1", ITEM))
         self.assertEqual(order, ["compose", "card", "intro"])
+        self.remember.assert_awaited_once()
+        stream, message_id, receipt, text = self.remember.await_args.args
+        self.assertEqual((stream, message_id, receipt["message_id"]), (STREAM, "card-1", "card-1"))
+        self.assertEqual(text, f"[B站小程序] {ITEM.title}\nhttps://www.bilibili.com/video/{ITEM.bvid}")
         self.send.custom.assert_awaited_once_with("json", json.dumps(CARD, ensure_ascii=False), "real-session",
                                                 return_details=True, processed_plain_text=f"[B站小程序] {ITEM.title}")
         self.send.text.assert_awaited_once_with(
-            INTRO, "real-session", return_details=True)
+            INTRO, "real-session", return_details=True, sync_to_maisaka_history=True, maisaka_source_kind="guided_reply")
         row = self.store.latest_share("1")
         self.assertEqual(row["message_id"], "intro-1")
         self.assertIn("视频卡片已发送", record_row(row, "shares", "Asia/Shanghai")["reason"])
@@ -245,7 +250,8 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已分享至群聊", await self.sharer.share("1", ITEM))
         self.sharer.compose_card.assert_awaited_once_with(ITEM)
         self.sharer.read_card.assert_awaited_once_with(GROUP, "card-1")
-        self.send.text.assert_awaited_once_with(INTRO, "real-session", return_details=True)
+        self.send.text.assert_awaited_once_with(
+            INTRO, "real-session", return_details=True, sync_to_maisaka_history=True, maisaka_source_kind="guided_reply")
         self.assertNotIn("http", self.send.text.await_args.args[0])
         self.assertEqual(self.store.latest_share("1")["status"], "sent")
 
@@ -274,6 +280,7 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
                 await self.sharer.share("1", ITEM)
                 row = self.store.latest_share("1")
                 self.assertEqual((row["status"], row["card_sent"], row["message_id"]), ("unknown", 0, "card-1"))
+                self.remember.assert_not_awaited()
                 self.send.text.assert_not_awaited()
                 with self.store.connect() as db:
                     db.execute("DELETE FROM video_shares")
@@ -453,7 +460,8 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         self.chat.get_group_streams.return_value.insert(0, {**STREAM,"session_id":"placeholder","account_id":None})
         self.assertIn("已分享至群聊", await self.sharer.share("1", ITEM))
         self.send.text.assert_awaited_once_with(
-            f"{INTRO}\nhttps://www.bilibili.com/video/{ITEM.bvid}", "real-session", return_details=True)
+            f"{INTRO}\nhttps://www.bilibili.com/video/{ITEM.bvid}", "real-session", return_details=True,
+            sync_to_maisaka_history=True, maisaka_source_kind="guided_reply")
         self.store.initialize()
         await self.sharer.share("1", ITEM)
         self.send.text.assert_awaited_once()

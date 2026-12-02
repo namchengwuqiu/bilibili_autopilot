@@ -792,7 +792,8 @@ class SharePolishTests(unittest.IsolatedAsyncioTestCase):
                 ]
                 send = AsyncMock()
                 sharer = VideoSharer(
-                    store, lambda: plugin.config, chat, send, engine.may_publish, plugin._compose_share
+                    store, lambda: plugin.config, chat, send, engine.may_publish, plugin._compose_share,
+                    remember_card=plugin._remember_group_card,
                 )
                 result = await sharer.share("1", ITEM)
                 send.text.assert_not_awaited()
