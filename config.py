@@ -298,6 +298,16 @@ class CommentSection(PluginConfigBase):
             "step": 0.01,
         },
     )
+    track_visibility: bool = Field(
+        default=True, description="新一级评论发送后分两次只读核对展示情况",
+        json_schema_extra={"label": "跟踪一级评论展示",
+                           "hint": "随后台调度核对新评论，在管理页显示访客最新评论首页和按编号定位的结果。"},
+    )
+    visibility_pause_after: int = Field(
+        default=3, ge=0, le=10, description="连续多条评论两次出现明确展示差异时暂缓一级评论",
+        json_schema_extra={"label": "连续展示异常暂缓阈值",
+                           "hint": "默认 3 条。0 只记录。查询异常、超出首页和评论区关闭不计入。核对后手动 start 恢复。"},
+    )
     similarity_threshold: float = Field(
         default=0.88,
         ge=0.5,
@@ -460,6 +470,12 @@ class ReplySection(PluginConfigBase):
             "label": "每日收到回复分析上限",
             "hint": "默认每天最多分析 20 条，手动预览也计入；与视频分析额度分开统计，防止收到大量回复时持续调用模型。",
         },
+    )
+    per_user_per_thread: int = Field(
+        default=6, ge=1, le=10,
+        description="同一条根评论下对同一位网友最多跟进的次数",
+        json_schema_extra={"label": "每楼对同一网友最多跟进次数",
+                           "hint": "按 B 站用户 ID 累计，改名不重置。与整楼上限同时生效，失败也计入。"},
     )
     per_thread: int = Field(
         default=3,

@@ -23,6 +23,7 @@ from local_bilibili_autopilot.models import (
     ModelResponseError,
     ModelTimeoutError,
     VideoItem,
+    Visibility,
 )
 from local_bilibili_autopilot.plugin import BilibiliAutopilotPlugin
 from local_bilibili_autopilot.state import StateStore
@@ -141,39 +142,65 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_comment_visibility_compares_public_and_author_reads_without_posting(self):
         bvid, rpid = "BV1xx411c7mD", "9988"
         aid = bvid2aid(bvid)
-        visible = {"code": 0, "data": {"root": {"oid": aid, "rpid": int(rpid), "mid": 1}}}
-        missing = {"code": 12006, "message": "没有该评论"}
+        target = {"oid": aid, "rpid": int(rpid), "mid": 1, "ctime": 100}
+        prior = dict(target, rpid=8000, ctime=95, mid=2)
+        visible = {"code": 0, "data": {"root": target}}
+        missing = {"code": 12006}
         public_calls = []
         public = missing
 
+        def page(*rows):
+            return {"code": 0, "data": {"cursor": {"mode": 2}, "replies": list(rows)}}
+
+        listing = page(prior)
+
         async def lookup(request):
             public_calls.append(request)
-            return httpx.Response(200, json=public)
+            return httpx.Response(200, json=listing if request.url.path.endswith("/main") else public)
 
         await self.client.public_http.aclose()
         self.client.public_http = httpx.AsyncClient(
             cookies={"SESSDATA": "must-not-send"}, transport=httpx.MockTransport(lookup),
         )
         self.payload = visible
-        self.assertEqual(await self.client.comment_visibility(bvid, rpid, "1"), "发布账号可查到，公开可见性未确认")
-        self.assertNotIn("cookie", public_calls[0].headers)
+
+        async def check():
+            return await self.client.comment_visibility(bvid, rpid, "1")
+
+        self.assertEqual(await check(), Visibility.AUTHOR)
         self.assertIn("SESSDATA=test-only", self.calls[0].headers["cookie"])
-        for request in (public_calls[0], self.calls[0]):
-            self.assertEqual(request.method, "GET")
-            self.assertEqual(request.url.params["root"], rpid)
-            self.assertEqual(request.url.params["oid"], str(aid))
-
-        public = visible
-        self.assertEqual(await self.client.comment_visibility(bvid, rpid, "1"), "已确认访客可查到")
-        public = {"code": -412, "message": "请求受限"}
-        self.assertIsNone(await self.client.comment_visibility(bvid, rpid, "1"))
-        self.assertEqual(len(self.calls), 1)
-
-        public = missing
         self.payload = missing
-        self.assertEqual(await self.client.comment_visibility(bvid, rpid, "1"), "公开可见性未确认，发布账号也查不到")
-        self.payload = {"code": 0, "data": {"root": {"oid": aid, "rpid": int(rpid), "mid": 2}}}
-        self.assertEqual(await self.client.comment_visibility(bvid, rpid, "1"), "公开可见性未确认，发布账号查询未能完成")
+        self.assertEqual(await check(), Visibility.MISSING)
+        self.payload = {"code": 0, "data": {"root": dict(target, mid=2)}}
+        self.assertEqual(await check(), Visibility.UNKNOWN)
+        public = visible
+        self.payload = page(target, prior)
+        self.assertEqual(await check(), Visibility.DIFFERENT)
+        self.payload = page(target, dict(prior, rpid=1234))
+        self.assertEqual(await check(), Visibility.LOCATED)
+        count = len(self.calls)
+        listing = page(dict(prior, ctime=105))
+        self.assertEqual(await check(), Visibility.OLDER)
+        listing = page(target)
+        self.assertEqual(await check(), Visibility.LISTED)
+        listing = {"code": 12002}
+        self.assertEqual(await check(), Visibility.CLOSED)
+        listing = {"code": -412}
+        self.assertEqual(await check(), Visibility.UNKNOWN)
+        listing = page(prior)
+        public = {"code": -412}
+        self.assertEqual(await check(), Visibility.UNKNOWN)
+        self.assertEqual(len(self.calls), count)
+        self.assertTrue(all("cookie" not in r.headers for r in public_calls))
+        for request in public_calls + self.calls:
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.params["oid"], str(aid))
+            if request.url.path.endswith("/main"):
+                self.assertEqual(request.url.params["mode"], "2")
+                self.assertNotIn("seek_rpid", request.url.params)
+                self.assertNotIn("root", request.url.params)
+            else:
+                self.assertEqual(request.url.params["root"], rpid)
 
     async def test_pause_while_signing_prevents_post(self):
         entered, release = asyncio.Event(), asyncio.Event()

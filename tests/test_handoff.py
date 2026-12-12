@@ -502,7 +502,7 @@ class HostModelRoutingTests(unittest.IsolatedAsyncioTestCase):
         async def generate(prompt, *, model, **kwargs):
             system = prompt[0]["content"]
             if "evidence_review" in system:
-                if json.loads(prompt[1]["content"])["original_draft"] and model == "utils":
+                if json.loads(prompt[1]["content"]).get("original_draft") and model == "utils":
                     await asyncio.Event().wait()
                 raw = support()
             else:
@@ -720,6 +720,7 @@ class SharePolishTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reason", first_context)
         review_context = json.loads(self.plugin._generate.await_args_list[3].args[0][1]["content"])
         self.assertEqual(review_context["body"], result)
+        self.assertNotIn("original_draft", review_context)
         self.assertEqual(len(trace["draft_attempts"]), 2)
         self.assertFalse(trace["draft_attempts"][0]["review"]["supported"])
         self.assertNotIn("validation_feedback", self.context)

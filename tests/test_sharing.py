@@ -2,7 +2,7 @@ from pathlib import Path
 from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import asyncio
 import json
@@ -270,6 +270,24 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         await self.sharer.share("1", ITEM)
         self.send.custom.assert_awaited_once()
 
+    async def test_delayed_card_receipt_only_retries_reads(self):
+        self.enable_card()
+        self.comment_sent()
+        read = self.sharer.read_card.side_effect
+        async def lagged(group, message):
+            if self.sharer.read_card.await_count == 1:
+                return None
+            if self.sharer.read_card.await_count == 2:
+                raise asyncio.TimeoutError
+            return await read(group, message)
+        self.sharer.read_card.side_effect = lagged
+        with patch("local_bilibili_autopilot.sharing.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await self.sharer.share("1", ITEM)
+        self.assertEqual([c.args[0] for c in sleep.await_args_list], [1, 2])
+        self.send.custom.assert_awaited_once()
+        self.send.text.assert_awaited_once()
+        self.assertEqual(self.store.latest_share("1")["status"], "sent")
+
     async def test_card_readback_unavailable_stops_intro_and_retains_receipt(self):
         for unavailable in (None, asyncio.TimeoutError()):
             with self.subTest(unavailable=type(unavailable).__name__):
@@ -277,7 +295,10 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
                 self.comment_sent()
                 self.sharer.read_card.side_effect = unavailable if isinstance(unavailable, Exception) else None
                 self.sharer.read_card.return_value = None
-                await self.sharer.share("1", ITEM)
+                self.sharer.read_card.reset_mock()
+                with patch("local_bilibili_autopilot.sharing.asyncio.sleep", new_callable=AsyncMock):
+                    await self.sharer.share("1", ITEM)
+                self.assertEqual(self.sharer.read_card.await_count, 3)
                 row = self.store.latest_share("1")
                 self.assertEqual((row["status"], row["card_sent"], row["message_id"]), ("unknown", 0, "card-1"))
                 self.remember.assert_not_awaited()

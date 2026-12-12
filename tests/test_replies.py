@@ -126,6 +126,15 @@ class ReplyEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.stats('1',0)['unresolved'],[MESSAGE.bvid])
         self.assertEqual(self.store.pending_replies('1','publish',0,self.now+10000),[])
 
+    async def test_visibility_hold_keeps_followups_available(self):
+        with self.store.connect() as db:
+            db.execute("INSERT INTO meta VALUES (?, ?)", ("visibility_hold:1", str(NOW)))
+        self.assertIn("已提交跟进回复", await self.engine.reply_round())
+        self.client.publish_reply.assert_awaited_once()
+        self.client.publish.assert_not_awaited()
+        self.assertTrue(self.store.stats("1", 0)["visibility_hold"])
+        self.assertFalse(self.engine.paused)
+
     async def test_live_reply_targets_incoming_message_and_is_not_repeated(self):
         self.assertIn('已提交跟进回复',await self.engine.reply_round())
         args=self.client.publish_reply.await_args.args
@@ -174,6 +183,42 @@ class ReplyEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(known['600']['root_rpid'],500)
         self.assertEqual(known['600']['root_text'],MESSAGE.root_text)
         self.assertEqual(self.client.publish_reply.await_args.args[0].source_rpid,901)
+
+    async def test_history_and_limit_follow_sender_id_within_a_thread(self):
+        self.cfg.replies.per_thread = 6
+        self.cfg.replies.per_user_per_thread = 1
+        await self.engine.reply_round()
+        self.now += 601
+        same = replace(MESSAGE, source_rpid=901, target_rpid=600, sender_name="新昵称", received_at=self.now)
+        other = replace(same, source_rpid=902, sender_uid="42", sender_name=MESSAGE.sender_name)
+        self.assertEqual(self.store.conversation("1", other), [])
+        self.assertEqual(self.store.conversation("2", same), [])
+        history = self.store.conversation("1", same)
+        self.assertEqual(len(history), 1)
+        self.assertTrue(history[0]["in_reply_chain"])
+        self.assertEqual(history[0]["incoming"], MESSAGE.text)
+        self.assertEqual(self.store.reserve_reply("1", same, "新回复", self.now, 0, 8, 600, 6, .88, 1), "user_limit")
+        self.client.incoming_replies.return_value = [same, other]
+        self.generate.return_value = json.dumps({"should_reply": True, "reply": "这里用的是主题变奏", "reason": "解释"})
+        self.client.publish_reply.return_value = "601"
+        await self.engine.reply_round()
+        self.assertEqual(self.client.publish_reply.await_args.args[0].source_rpid, 902)
+        self.assertEqual(json.loads(self.generate.await_args.args[0][1]["content"])["recent_conversation"], [])
+        self.assertEqual(self.store.conversation("1", other), [])
+        self.assertEqual(self.store.reply_limit("1", same, 2, 6), "thread_limit")
+
+    async def test_direct_parent_survives_six_more_recent_side_messages(self):
+        await self.engine.reply_round()
+        for index in range(7):
+            side = replace(MESSAGE, source_rpid=910+index, text=f"旁支{index}", received_at=NOW+index)
+            self.store.receive_replies("1", [side])
+            self.store.decide_reply("1", side.source_rpid, "publish", NOW+index, "skipped")
+        current = replace(MESSAGE, source_rpid=920, target_rpid=600, received_at=NOW+15)
+        history = self.store.conversation("1", current)
+        self.assertEqual(len(history), 6)
+        self.assertEqual(history[0]["incoming"], MESSAGE.text)
+        self.assertTrue(history[0]["in_reply_chain"])
+        self.assertFalse(history[-1]["in_reply_chain"])
 
     async def test_per_thread_limit_prevents_endless_conversation(self):
         self.cfg.replies.per_thread=1

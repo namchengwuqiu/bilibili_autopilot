@@ -13,7 +13,7 @@ import json
 import sqlite3
 import time
 
-from .models import IncomingReply, VideoItem, next_local_day, normalized
+from .models import IncomingReply, VideoItem, Visibility, next_local_day, normalized, repeats_framing
 
 
 RETRY_OUTCOMES = {"read_error", "model_error", "model_timeout", "invalid_decision"}
@@ -75,6 +75,13 @@ class StateStore:
                     PRIMARY KEY (uid, bvid), UNIQUE (uid, text_hash)
                 );
                 CREATE INDEX IF NOT EXISTS attempts_time ON attempts(uid, ts);
+                CREATE TABLE IF NOT EXISTS comment_checks (
+                    uid TEXT NOT NULL, bvid TEXT NOT NULL, rpid TEXT NOT NULL, posted REAL NOT NULL,
+                    next_at REAL NOT NULL, checked REAL NOT NULL DEFAULT 0,
+                    first_result TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(uid,bvid)
+                );
+                CREATE INDEX IF NOT EXISTS comment_checks_due ON comment_checks(uid,next_at);
                 CREATE TABLE IF NOT EXISTS reply_poll (uid TEXT PRIMARY KEY, last_checked REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS reply_inbox (
                     uid TEXT NOT NULL, source_rpid INTEGER NOT NULL, bvid TEXT NOT NULL,
@@ -695,6 +702,7 @@ class StateStore:
                 "views": views,
                 "attempts": attempts,
                 "unresolved": sorted(set(unresolved)),
+                "visibility_hold": self._visibility_hold(db, uid),
                 "last_attempt": max(last, reply_last),
                 "reply_attempts": reply_attempts,
                 "reply_analyses": reply_analyses,
@@ -785,28 +793,64 @@ class StateStore:
                     (uid, str(source_rpid), mode, ts),
                 )
 
-    def reply_thread_count(self, uid: str, root_rpid: int) -> int:
-        with self.connect() as db:
-            return db.execute(
-                "SELECT count(*) FROM reply_attempts WHERE uid=? AND root_rpid=?", (uid, root_rpid)
-            ).fetchone()[0]
+    @staticmethod
+    def _reply_limit(db: sqlite3.Connection, uid: str, message: IncomingReply,
+                     thread_limit: int, user_limit: int) -> str:
+        # 发送尝试长期计数。可用历史收件箱还原接收者，旧数据缺少身份时仍占整楼额度。
+        rows = db.execute(
+            "SELECT i.payload FROM reply_attempts a LEFT JOIN reply_inbox i "
+            "ON i.uid=a.uid AND i.root_rpid=a.root_rpid AND i.source_rpid=a.source_rpid "
+            "WHERE a.uid=? AND a.root_rpid=?", (uid, message.root_rpid),
+        ).fetchall()
+        if len(rows) >= thread_limit:
+            return "thread_limit"
+        if sum(bool(r[0]) and json.loads(r[0]).get("sender_uid") == message.sender_uid for r in rows) >= user_limit:
+            return "user_limit"
+        return ""
 
-    def conversation(self, uid: str, root_rpid: int) -> List[Dict[str, Any]]:
+    def reply_limit(self, uid: str, message: IncomingReply, thread_limit: int, user_limit: int) -> str:
+        with self.connect() as db:
+            return self._reply_limit(db, uid, message, thread_limit, user_limit)
+
+    def conversation(self, uid: str, message: IncomingReply) -> List[Dict[str, Any]]:
+        """同楼同网友的历史。先沿被回复的消息找祖先，剩余位置再补该网友的近况。"""
         with self.connect() as db:
             rows = db.execute(
-                "SELECT i.payload,d.text,d.outcome FROM reply_inbox i JOIN reply_decisions d "
+                "SELECT i.payload,d.text,d.outcome,a.rpid FROM reply_inbox i JOIN reply_decisions d "
                 "ON d.uid=i.uid AND d.source_rpid=i.source_rpid AND d.mode='publish' "
-                "WHERE i.uid=? AND i.root_rpid=? ORDER BY i.received_at DESC LIMIT 6",
-                (uid, root_rpid),
+                "LEFT JOIN reply_attempts a ON a.uid=i.uid AND a.source_rpid=i.source_rpid AND a.status='sent' "
+                "WHERE i.uid=? AND i.root_rpid=? AND i.bvid=? AND i.source_rpid!=? AND i.received_at<=? "
+                "ORDER BY i.received_at DESC,i.source_rpid DESC",
+                (uid, message.root_rpid, message.bvid, message.source_rpid, message.received_at),
             ).fetchall()
-            return [
-                {
-                    "incoming": json.loads(r["payload"])["text"][:2000],
-                    "my_reply": r["text"] if r["outcome"] == "sent" else "",
-                    "outcome": r["outcome"],
-                }
-                for r in reversed(rows)
-            ]
+        history = [(json.loads(r["payload"]), r) for r in rows]
+        history = [(m, r) for m, r in history if m.get("sender_uid") == message.sender_uid]
+        parents = {r["rpid"]: str(m.get("target_rpid")) for m, r in history if r["rpid"]}
+        branch = set()
+        target = str(message.target_rpid)
+        while target in parents and target not in branch:
+            branch.add(target)
+            target = parents[target]
+        ranked = sorted(range(len(history)), key=lambda k: history[k][1]["rpid"] not in branch)
+        result = []
+        for k in sorted(ranked[:6], reverse=True):
+            incoming, row = history[k]
+            result.append({
+                "speaker": "当前网友", "incoming": incoming["text"][:500],
+                "my_reply": row["text"] if row["outcome"] == "sent" else "",
+                "outcome": row["outcome"], "in_reply_chain": row["rpid"] in branch,
+            })
+        return result
+
+    @staticmethod
+    def _recent_comments(db: sqlite3.Connection, uid: str) -> List[str]:
+        return [r[0] for r in db.execute(
+            "SELECT text FROM attempts WHERE uid=? AND status='sent' ORDER BY ts DESC LIMIT 6", (uid,),
+        )]
+
+    def recent_comments(self, uid: str) -> List[str]:
+        with self.connect() as db:
+            return self._recent_comments(db, uid)
 
     def browse_context(self, uid: str) -> List[Dict[str, Any]]:
         with self.connect() as db:
@@ -901,6 +945,11 @@ class StateStore:
                 (uid,),
             ).fetchone()
             reply_poll_row = db.execute("SELECT last_checked FROM reply_poll WHERE uid=?", (uid,)).fetchone()
+            visibility_hold = self._visibility_hold(db, uid)
+            last_check = db.execute(
+                "SELECT bvid,checked,result FROM comment_checks WHERE uid=? AND checked>0 ORDER BY checked DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
             share_row = db.execute("SELECT * FROM video_shares WHERE uid=? ORDER BY ts DESC LIMIT 1", (uid,)).fetchone()
             recoveries = [
                 dict(row) for row in db.execute("SELECT * FROM read_recovery WHERE uid=? ORDER BY retry_at", (uid,))
@@ -926,12 +975,14 @@ class StateStore:
                 "views": views,
                 "attempts": attempts,
                 "unresolved": sorted(set(unresolved)),
+                "visibility_hold": visibility_hold,
                 "last_attempt": max(last, reply_last_attempt),
                 "reply_attempts": reply_attempts,
                 "reply_analyses": reply_analyses,
             },
             "choice": dict(choice_row) if choice_row else None,
             "reply_last": reply_poll_row[0] if reply_poll_row else 0,
+            "last_check": dict(last_check) if last_check else None,
             "last_share": dict(share_row) if share_row else None,
             "recoveries": recoveries,
             "daily_usage": list(report.values()),
@@ -975,6 +1026,11 @@ class StateStore:
                 item = dict(row)
                 if kind in {"visits", "attempts"}:
                     if kind == "attempts":
+                        check = db.execute(
+                            "SELECT first_result,result,next_at,checked FROM comment_checks WHERE uid=? AND bvid=?",
+                            (uid, item["bvid"]),
+                        ).fetchone()
+                        item["check"] = dict(check) if check else {}
                         visit = db.execute(
                             "SELECT * FROM visits WHERE uid=? AND bvid=? "
                             "ORDER BY CASE mode WHEN 'publish' THEN 0 ELSE 1 END,updated_at DESC LIMIT 1",
@@ -1031,6 +1087,8 @@ class StateStore:
                 "SELECT 1 FROM reply_attempts WHERE uid=? AND status IN ('pending','unknown')", (uid,)
             ).fetchone():
                 return "unresolved"
+            if self._visibility_hold(db, uid):
+                return "visibility_hold"
             if db.execute("SELECT 1 FROM attempts WHERE uid=? AND bvid=?", (uid, bvid)).fetchone():
                 return "duplicate_video"
             if db.execute("SELECT count(*) FROM attempts WHERE uid=? AND ts>=?", (uid, day_start)).fetchone()[0] >= limit:
@@ -1051,6 +1109,8 @@ class StateStore:
                 return "duplicate_text"
             if any(SequenceMatcher(None, canonical, normalized(row["text"])).ratio() >= similarity for row in all_rows):
                 return "similar_text"
+            if repeats_framing(text, self._recent_comments(db, uid)):
+                return "repeated_framing"
             db.execute(
                 "INSERT INTO attempts(uid,bvid,ts,text,text_hash,status) VALUES (?,?,?,?,?,'pending')",
                 (uid, bvid, now, text, digest),
@@ -1068,6 +1128,7 @@ class StateStore:
         cooldown: int,
         thread_limit: int,
         similarity: float,
+        user_limit: int = 6,
     ) -> str:
         with self.connect(durable=True) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1100,13 +1161,9 @@ class StateStore:
                 >= limit
             ):
                 return "daily_limit"
-            if (
-                db.execute(
-                    "SELECT count(*) FROM reply_attempts WHERE uid=? AND root_rpid=?", (uid, message.root_rpid)
-                ).fetchone()[0]
-                >= thread_limit
-            ):
-                return "thread_limit"
+            blocked = self._reply_limit(db, uid, message, thread_limit, user_limit)
+            if blocked:
+                return blocked
             recent = db.execute(
                 "SELECT ts,text FROM attempts WHERE uid=? UNION ALL SELECT ts,text FROM reply_attempts "
                 "WHERE uid=? ORDER BY ts DESC LIMIT 30",
@@ -1136,14 +1193,64 @@ class StateStore:
                 (status, rpid, uid, source_rpid),
             )
 
-    def finish(self, uid: str, bvid: str, status: str, rpid: str = "") -> None:
+    def finish(self, uid: str, bvid: str, status: str, rpid: str = "", *, track: bool = False) -> None:
         if status not in {"sent", "rejected", "unknown", "cancelled"}:
             raise ValueError("invalid attempt status")
         with self.connect(durable=True) as db:
-            db.execute(
+            updated = db.execute(
                 "UPDATE attempts SET status=?,rpid=? WHERE uid=? AND bvid=? AND status='pending'",
                 (status, rpid, uid, bvid),
             )
+            if updated.rowcount and track and status == "sent" and rpid:
+                db.execute(
+                    "INSERT INTO comment_checks(uid,bvid,rpid,posted,next_at) "
+                    "SELECT uid,bvid,rpid,ts,ts+600 FROM attempts WHERE uid=? AND bvid=?", (uid, bvid)
+                )
+
+    def due_check(self, uid: str, now: float) -> Optional[Dict[str, Any]]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM comment_checks WHERE uid=? AND next_at>0 AND next_at<=? AND posted>? "
+                "ORDER BY next_at LIMIT 1", (uid, now, now - 86400),
+            ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _visibility_hold(db: sqlite3.Connection, uid: str) -> bool:
+        return db.execute("SELECT 1 FROM meta WHERE key=?", ("visibility_hold:" + uid,)).fetchone() is not None
+
+    def release_visibility_hold(self, uid: str, now: float) -> None:
+        with self.connect(durable=True) as db:
+            removed = db.execute("DELETE FROM meta WHERE key=?", ("visibility_hold:" + uid,))
+            if removed.rowcount:
+                db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("visibility_reset:" + uid, str(now)))
+
+    def record_check(self, row: Dict[str, Any], result: Visibility, now: float, threshold: int) -> bool:
+        """两次观察至少间隔 15 分钟。重复调度、重启、跳过或不确定结果均不能凑足异常次数。"""
+        uid = row["uid"]
+        first = not row["first_result"]
+        next_at = max(row["posted"] + 2400, now + 900) if first else 0
+        with self.connect(durable=True) as db:
+            updated = db.execute(
+                "UPDATE comment_checks SET first_result=?,result=?,checked=?,next_at=? "
+                "WHERE uid=? AND bvid=? AND rpid=? AND next_at=? AND next_at>0 AND next_at<=?",
+                (row["first_result"] or result.name, result.name, now, next_at,
+                 uid, row["bvid"], row["rpid"], row["next_at"], now),
+            )
+            if not updated.rowcount or first or not threshold or self._visibility_hold(db, uid):
+                return False
+            reset = db.execute("SELECT value FROM meta WHERE key=?", ("visibility_reset:" + uid,)).fetchone()
+            recent = db.execute(
+                "SELECT c.first_result,c.result,c.next_at FROM attempts a LEFT JOIN comment_checks c "
+                "ON a.uid=c.uid AND a.bvid=c.bvid AND a.rpid=c.rpid "
+                "WHERE a.uid=? AND a.status='sent' AND a.ts>? AND a.ts<=? ORDER BY a.ts DESC LIMIT ?",
+                (uid, float(reset[0]) if reset else 0, row["posted"], threshold),
+            ).fetchall()
+            adverse = {Visibility.DIFFERENT.name, Visibility.AUTHOR.name, Visibility.MISSING.name}
+            if len(recent) < threshold or not all(r[2] == 0 and r[0] in adverse and r[1] in adverse for r in recent):
+                return False
+            db.execute("INSERT INTO meta VALUES (?,?)", ("visibility_hold:" + uid, str(now)))
+            return True
 
     def acknowledge(self, uid: str, bvid: str) -> bool:
         with self.connect(durable=True) as db:

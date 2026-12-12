@@ -108,6 +108,23 @@ class VideoSharer:
                 lines.append(f"QQ 群 {group_id}：未确认唯一的真实会话，分享时会重新检查")
         return "；".join(lines)
 
+    async def _read_receipt(self, group_id: str, message_id: str, cfg: AutopilotConfig) -> Any:
+        """只重查同一回执。已读到的卡片交给原校验流程，替换或不匹配时不重试。"""
+        if self.read_card is None:
+            return None
+        for delay in (0, 1, 2):
+            if delay:
+                await asyncio.sleep(delay)
+                if not self.can_send() or self.get_config() != cfg:
+                    return None
+            try:
+                message = await asyncio.wait_for(self.read_card(group_id, message_id), timeout=3)
+            except (asyncio.TimeoutError, ConnectionError):
+                continue
+            if message is not None:
+                return message
+        return None
+
     async def share(self, uid: str, item: VideoItem) -> str:
         cfg = self.get_config().model_copy(deep=True)
         targets = tuple(cfg.share.qq_group_ids)
@@ -158,7 +175,7 @@ class VideoSharer:
                         detail = f"{card_label}未取得 QQ 发送回执，结果待核对；未发送分享感想，不会自动重发"
                     else:
                         phase = f"{card_label}群记录核对"
-                        message = await asyncio.wait_for(self.read_card(group_id, message_id), timeout=10)
+                        message = await asyncio.wait_for(self._read_receipt(group_id, message_id, cfg), timeout=10)
                         status = card_receipt_outcome(message, card, group_id, message_id)
                         post_started = False
                         if status != "sent":

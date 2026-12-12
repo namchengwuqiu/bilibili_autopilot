@@ -72,6 +72,10 @@ active_end_hour = 23
 timezone = "Asia/Shanghai"
 
 [comment]
+# 新一级评论在发布后分两次只读核对。
+track_visibility = true
+# 连续多少条两次出现明确展示差异后暂缓一级评论。0 只记录。
+visibility_pause_after = 3
 # 自动发表评论
 # 关闭时只生成预览记录；开启后，运行中的插件可把评论发到 B 站。使用 /bili_auto start 启动；/bili_auto preview 始终只预览。
 publish_enabled = false
@@ -139,6 +143,8 @@ analyses_per_day = 20
 # 同一条讨论最多跟进次数
 # 默认在一条根评论下最多跟进 3 次，按账号长期累计，失败也计入，防止与别人反复对话。
 per_thread = 3
+# 同一楼内对每位网友的跟进上限，与整楼上限同时生效。
+per_user_per_thread = 6
 # 跟进回复最短发送间隔（秒）
 # 默认 900 秒＝15 分钟，从最近一次评论或跟进回复发送尝试算起；等待期间保留收到的消息，下次检查时再考虑。
 min_interval_seconds = 900

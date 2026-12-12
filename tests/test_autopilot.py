@@ -12,7 +12,7 @@ import unittest
 from local_bilibili_autopilot.client import BiliClient, PlatformError, UnknownPublish
 from local_bilibili_autopilot.config import AutopilotConfig
 from local_bilibili_autopilot.engine import Autopilot
-from local_bilibili_autopilot.models import (Evidence, IncomingReply, ModelResponseError, ModelTimeoutError, VideoItem, active_time, local_day_start,
+from local_bilibili_autopilot.models import (Evidence, IncomingReply, ModelResponseError, ModelTimeoutError, VideoItem, Visibility, active_time, local_day_start,
                                            parse_browse_decision, parse_decision, recommendations)
 from local_bilibili_autopilot.state import StateStore
 
@@ -52,6 +52,117 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.store = StateStore(Path(self.temp.name) / "state.sqlite3")
         self.engine = Autopilot(self.client, self.store, lambda: self.cfg, self.generate, self.persona, lambda: self.now, review=AsyncMock(return_value=json.dumps({"supported":True,"kind":"factual","reason":"模拟复核通过"})))
         await self.engine.initialize()
+
+    async def test_two_scheduled_checks_are_read_only_and_restart_safe(self):
+        await self.engine.start()
+        await self.engine.round()
+        self.client.comment_visibility.return_value = Visibility.DIFFERENT
+        self.now += 599
+        await self.engine.check_due_visibility()
+        self.client.comment_visibility.assert_not_awaited()
+        self.now += 1
+        self.assertFalse(await self.engine.check_due_visibility())
+        self.client.comment_visibility.assert_awaited_once_with("BV1234567890", "9988", "1001")
+        await self.engine.initialize()
+        self.now += 1800
+        self.cfg.comment.track_visibility = False
+        await self.engine.check_due_visibility()
+        self.cfg.comment.track_visibility = True
+        self.client.comment_visibility.return_value = Visibility.LISTED
+        self.assertFalse(await self.engine.check_due_visibility())
+        await self.engine.check_due_visibility()
+        self.assertEqual(self.client.comment_visibility.await_count, 2)
+        self.client.publish.assert_awaited_once()
+        self.generate.assert_awaited_once()
+        row = self.store.page_records("1001", "attempts", "", 1)["rows"][0]
+        self.assertEqual((row["check"]["first_result"], row["check"]["result"]), ("DIFFERENT", "LISTED"))
+        self.assertEqual(row["status"], "sent")
+        self.assertIsNone(self.store.due_check("1001", self.now))
+
+    async def test_persistent_visibility_hold_is_scoped_and_explicitly_released(self):
+        await self.engine.start()
+        uid = self.client.uid
+        for i in range(4):
+            bv = f"BV{i:010d}"
+            with self.store.connect() as db:
+                db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?)", (uid, bv, self.now, "原文", bv, "pending", ""))
+            self.store.finish(uid, bv, "sent", str(9000+i), track=True)
+            self.now += 600
+            row = self.store.due_check(uid, self.now)
+            self.assertIsNone(self.store.due_check("other", self.now))
+            self.assertFalse(self.store.record_check(row, Visibility.DIFFERENT, self.now, 3))
+            self.now += 1800
+            self.assertFalse(self.store.record_check(row, Visibility.AUTHOR, self.now, 3))
+            again = self.store.due_check(uid, self.now)
+            result = Visibility.UNKNOWN if i == 0 else Visibility.DIFFERENT
+            self.assertEqual(self.store.record_check(again, result, self.now, 3), i == 3)
+            self.now += 600
+        await self.engine.initialize()
+        self.assertTrue(self.store.stats(uid, 0)["visibility_hold"])
+        self.assertFalse(self.store.stats("other", 0)["visibility_hold"])
+        self.assertIn("暂缓一级评论", await self.engine.status())
+        self.assertEqual(self.store.reserve(uid, ITEM.bvid, "新评论", self.now, 0, 12, 0, .88), "visibility_hold")
+        await self.engine.start(automatic=True)
+        self.assertTrue(self.store.stats(uid, 0)["visibility_hold"])
+        await self.engine.start()
+        self.assertFalse(self.store.stats(uid, 0)["visibility_hold"])
+        self.assertEqual(self.store.reserve(uid, ITEM.bvid, "新评论", self.now, 0, 12, 0, .88), "reserved")
+        self.client.publish.assert_not_awaited()
+
+    async def test_visibility_threshold_zero_records_both_checks_without_stopping_posts(self):
+        await self.engine.start()
+        self.cfg.comment.visibility_pause_after = 0
+        await self.engine.round()
+        self.client.comment_visibility.return_value = Visibility.AUTHOR
+        for elapsed in (600, 1800):
+            self.now += elapsed
+            self.assertFalse(await self.engine.check_due_visibility())
+        self.assertFalse(self.store.stats(self.client.uid, 0)["visibility_hold"])
+        row = self.store.page_records(self.client.uid, "attempts", "", 1)["rows"][0]
+        self.assertEqual(row["check"]["first_result"], "AUTHOR")
+        self.assertEqual(row["check"]["result"], "AUTHOR")
+        self.assertEqual(row["check"]["next_at"], 0)
+
+    async def test_unknown_or_stale_checks_never_count_as_discrepancies(self):
+        await self.engine.start()
+        self.cfg.comment.visibility_pause_after = 1
+        await self.engine.round()
+        self.now += 2300
+        self.client.comment_visibility.side_effect = asyncio.TimeoutError
+        self.assertFalse(await self.engine.check_due_visibility())
+        self.now += 300
+        self.assertIsNone(self.store.due_check(self.client.uid, self.now))
+        self.now += 600
+        self.client.comment_visibility.side_effect = None
+        self.client.comment_visibility.return_value = Visibility.AUTHOR
+        self.assertFalse(await self.engine.check_due_visibility())
+        self.assertFalse(self.store.stats(self.client.uid, 0)["visibility_hold"])
+        self.assertIsNone(self.store.due_check(self.client.uid, self.now+86400))
+
+    async def test_recent_style_only_shares_common_habits_and_blocks_reused_openings(self):
+        await self.engine.start()
+        for i, text in enumerate(("这个设计真的挺好玩，旁白有意思", "这个设计真的挺耐看，值得留意配色")):
+            bv = f"BV{i:010d}"
+            self.assertEqual(self.store.reserve("1001", bv, text, NOW-8000+i, 0, 12, 0, .88), "reserved")
+            self.store.finish("1001", bv, "sent", str(600+i))
+        self.assertEqual(self.store.reserve("1001", "BV0000000003", "这个设计真的改变了结局", NOW, 0, 12, 0, .88),
+                         "repeated_framing")
+        await self.engine.round()
+        data = json.loads(self.generate.await_args.args[0][1]["content"])
+        self.assertIn("挺", data["recent_style"])
+        self.assertNotIn("旁白", str(data))
+        self.assertEqual(self.store.recent_comments("other"), [])
+
+    async def test_repetitive_comment_skips_review_and_publication(self):
+        await self.engine.start()
+        for i, text in enumerate(("这个设计真的挺好玩，旁白有意思", "这个设计真的挺耐看，值得留意配色")):
+            bv = f"BV{i:010d}"
+            self.store.reserve("1001", bv, text, NOW-8000+i, 0, 12, 0, .88)
+            self.store.finish("1001", bv, "sent", str(600+i))
+        self.generate.return_value = decision(comment="这个设计真的改变了结局")
+        self.assertIn("同一开头或结尾", await self.engine.round())
+        self.engine.review.assert_not_awaited()
+        self.client.publish.assert_not_awaited()
 
     async def test_initial_state_does_not_browse_or_publish(self):
         self.assertTrue(self.engine.paused)

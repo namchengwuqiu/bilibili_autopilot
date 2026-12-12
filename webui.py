@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 import json
 
+from .models import Visibility
 from .sharing import SHARE_OUTCOMES
 from .state import MAX_FAILURES, RETRY_OUTCOMES
 
@@ -21,10 +22,12 @@ OUTCOMES = {
     "evicted": "候选池已满，择优淘汰",
     "new": "等待判断", "would_reply": "拟跟进回复",
 }
-BLOCKS = {"daily_limit": "今日评论额度已满", "cooldown": "仍在评论间隔中", "duplicate_text": "评论完全重复",
+BLOCKS = {"visibility_hold": "连续展示异常，暂缓一级评论",
+          "repeated_framing": "近期多次使用同一开头或结尾",
+          "daily_limit": "今日评论额度已满", "cooldown": "仍在评论间隔中", "duplicate_text": "评论完全重复",
           "similar_text": "评论过于相似", "duplicate_video": "该视频已尝试评论", "paused": "已暂停",
           "unresolved": "存在待核对的发送结果"}
-BLOCKS.update(thread_limit="该讨论已达到跟进上限",duplicate_reply="该消息已处理",
+BLOCKS.update(user_limit="对该网友已达到本楼跟进上限", thread_limit="该讨论已达到跟进上限",duplicate_reply="该消息已处理",
               untracked_thread="根评论不在本地已发送记录中",untracked_target="被回复的评论不在本地记录中")
 
 
@@ -47,6 +50,18 @@ def record_row(row: Dict[str, Any], kind: str, timezone: str) -> Dict[str, Any]:
     result = {"time": local_time(row.get("ts",row.get("received_at")), timezone), "title": "", "bvid": "", "url": "",
               "outcome": "", "mode": "", "interest": "", "comment": "", "reason": "",
               "source": "", "rpid": "", "summary": "", "next_time": ""}
+    result["visibility"] = ""
+    if kind == "attempts" and row["status"] == "sent":
+        check = row.get("check") or {}
+        if not check:
+            result["visibility"] = "未跟踪"
+        elif check["result"]:
+            stages = [Visibility[check["first_result"]].value]
+            if not check["next_at"]:
+                stages.append(Visibility[check["result"]].value)
+            result["visibility"] = " → ".join(stages) + " · " + local_time(check["checked"], timezone)
+        else:
+            result["visibility"] = "尚未核对"
     result.update(sender='',incoming='',target='',source_rpid='',first_time='',updated_time='',send_time='',retry_status='')
     for field, timestamp in (('first_time',row.get('first_ts')),('updated_time',row.get('updated_at')),
                              ('send_time',row.get('send_ts'))):
@@ -102,6 +117,8 @@ def record_row(row: Dict[str, Any], kind: str, timezone: str) -> Dict[str, Any]:
                   comment=row["text"] if kind == "attempts" else str(detail.get("comment", "")),
                   reason=BLOCKS.get(str(detail.get("reason", row["detail"])), str(detail.get("reason", row["detail"]))),
                   rpid=row["rpid"] if kind == "attempts" else "")
+    if kind == "attempts" and row["rpid"].isdigit() and row["status"] == "sent":
+        result["url"] += f"/?comment_on=1&comment_root_id={row['rpid']}#reply{row['rpid']}"
     result["summary"] = (result["comment"] or result["reason"])[:100]
     if outcome in {"deferred", "quota_wait"} and detail.get("selection_time") and not detail.get("selected"):
         result["outcome"] = "本次未选中，仍保留候选"

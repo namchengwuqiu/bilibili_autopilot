@@ -26,6 +26,7 @@ from .models import (
     ModelResponseError,
     ModelTimeoutError,
     VideoItem,
+    Visibility,
     local_day_start,
     parse_share_text,
     parse_support,
@@ -443,11 +444,17 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             if not review["supported"]:
                 raise DecisionValidationError("unsupported_share", review["reason"])
 
+        async def compose_text(prompt: Any, config: AutopilotConfig, until: float) -> str:
+            # 为依据复核保留最多三分之一的剩余时间；模型切换也共用生成预算。
+            left = until - loop.time()
+            budget = left - min(cfg.model.review_timeout_seconds, left / 3)
+            return await generate_decision(prompt, config, str, budget, self._generate, generate_validated)
+
         draft_context = dict(context)
         draft_attempts = []
         for attempt in range(2):
             prompt = share_prompt(item, draft_context, persona=persona, extra_style=cfg.model.extra_style)
-            raw = await asyncio.wait_for(self._generate(prompt, cfg), timeout=remaining())
+            raw = await compose_text(prompt, cfg, deadline)
             record(draft_raw=raw, result_mode="skipped")
             current_attempt: Dict[str, Any] = {"raw": raw}
             draft_attempts.append(current_attempt)
@@ -490,8 +497,9 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             polish_cfg.model.candidates = [cfg.share.polish_model.strip()]
 
         async def polish() -> str:
-            raw = await self._generate(
-                polish_prompt(item, context, draft, persona=persona, extra_style=cfg.model.extra_style), polish_cfg
+            raw = await compose_text(
+                polish_prompt(item, context, draft, persona=persona, extra_style=cfg.model.extra_style),
+                polish_cfg, polish_deadline,
             )
             record(polish_raw=raw)
             text = parse_share_text(raw)
@@ -560,6 +568,8 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                     except (LoginRequired, ModelResponseError, PlatformError) as exc:
                         await self.engine.pause(str(exc))
                 if self.engine is not None and not self.engine.paused and self.config.plugin.enabled:
+                    if await self.engine.check_due_visibility():
+                        self.ctx.logger.warning("B站连续多条评论展示异常，已暂缓一级评论。请查看插件管理页，核对后手动 start 恢复")
                     if self.config.replies.enabled:
                         await self.engine.reply_round()
                     result = await self.engine.round()
@@ -619,6 +629,11 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         choice = snapshot["choice"]
         reply_last = snapshot["reply_last"]
         last_share = snapshot["last_share"]
+        check = snapshot["last_check"]
+        visibility = "等待新评论核对" if cfg.comment.track_visibility else "自动跟踪已关闭"
+        if check:
+            checked_at = local_time(check["checked"], cfg.browse.timezone)
+            visibility = f"{checked_at} {check['bvid']} · {Visibility[check['result']].value}"
         recoveries = snapshot["recoveries"]
         daily_usage = snapshot["daily_usage"]
         usage = daily_usage[0]
@@ -631,7 +646,9 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             if cfg.browse.autonomous_enabled
             else "定时运行中",
             "mode": ("评论及跟进回复暂缓（发送结果待核对，浏览继续）"
-                     if stats["unresolved"] else "允许自动评论") if cfg.comment.publish_enabled else "仅预览评论",
+                     if stats["unresolved"] else "展示异常，暂缓一级评论，核对后手动 start 恢复"
+                     if stats["visibility_hold"] else "允许自动评论") if cfg.comment.publish_enabled else "仅预览评论",
+            "visibility": visibility,
             "candidate_pool": await self.engine.candidate_pool_status(),
             "comment_cooldown": (self.engine.publication_hold(stats)
                                  or self.engine.comment_cooldown(stats, cfg) or "已满足发送间隔")
@@ -701,13 +718,16 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         row = await asyncio.to_thread(self.engine.store.latest_submitted_comment, uid)
         if row is None or self.client.uid != uid:
             return self._ui_result(False, "当前账号没有可核对的评论编号")
-        visibility = await self.client.comment_visibility(row["bvid"], row["rpid"], uid)
+        try:
+            visibility = await asyncio.wait_for(self.client.comment_visibility(row["bvid"], row["rpid"], uid), 8)
+        except asyncio.TimeoutError:
+            visibility = Visibility.UNKNOWN
         if self.client.uid != uid:
             return self._ui_result(False, "核对期间 B 站账号已切换，请重新核对")
         sent_at = local_time(row["ts"], self.config.browse.timezone)
         checked_at = local_time(self.engine.clock(), self.config.browse.timezone)
         return self._ui_result(
-            visibility is not None,
+            visibility is not None and visibility != Visibility.UNKNOWN,
             f"{row['bvid']}（评论 ID {row['rpid']}，{sent_at} 提交）\n"
             f"{checked_at} 核对结果：{visibility or '暂时无法核对公开可见性，请稍后再试'}",
         )

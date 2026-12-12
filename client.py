@@ -23,7 +23,7 @@ from bilibili_api.utils.network import Api
 import httpx
 import qrcode
 
-from .models import Evidence, IncomingReply, VideoItem, normalized, recommendations, subtitle_time_label
+from .models import Evidence, IncomingReply, VideoItem, Visibility, normalized, recommendations, subtitle_time_label
 from .transport import api_transport
 
 
@@ -567,55 +567,93 @@ class BiliClient:
             rows.append({"from": start, "to": end, "text": row["content"].strip()})
         return SubtitleText("\n".join(r["text"] for r in rows), rows)
 
-    async def comment_visibility(self, bvid: str, rpid: str, uid: str) -> Optional[str]:
-        """核对一级评论当前的展示情况。接口异常与明确查无此评论使用不同结果。"""
+    async def comment_visibility(self, bvid: str, rpid: str, uid: str) -> Visibility:
+        """先读不带定位参数的最新评论，再以详情和发布账号对照。访客请求永远去掉 Cookie。"""
         if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid) or not re.fullmatch(r"[1-9][0-9]*", rpid):
-            return None
+            return Visibility.UNKNOWN
         try:
             aid = bvid2aid(bvid)
         except ValueError:
-            return None
+            return Visibility.UNKNOWN
 
-        async def lookup(http: httpx.AsyncClient, credential: Optional[Credential] = None) -> Optional[bool]:
+        async def read(*, detail: bool = False, author: bool = False) -> Dict[str, Any]:
+            if author and (self.uid != uid or self.credential is None):
+                return {}
+            http = self.http if author else self.public_http
+            if detail:
+                url = comment.API["comment"]["sub_reply"]["url"]
+                params = {"root": rpid, "pn": 1, "ps": 1}
+            else:
+                url = "https://api.bilibili.com/x/v2/reply/main"
+                params = {"mode": 2, "next": 0, "ps": 20}
             request = http.build_request(
-                "GET", comment.API["comment"]["sub_reply"]["url"],
-                params={"type": 1, "oid": aid, "root": rpid, "pn": 1, "ps": 1},
+                "GET", url, params={"type": 1, "oid": aid, **params},
                 headers={"User-Agent": "Mozilla/5.0", "Referer": f"https://www.bilibili.com/video/{bvid}/"},
-                timeout=6,
+                timeout=5,
             )
             request.headers.pop("cookie", None)
-            if credential is not None:
-                httpx.Cookies(credential.get_cookies()).set_cookie_header(request)
+            if author:
+                httpx.Cookies(self.credential.get_cookies()).set_cookie_header(request)
             try:
                 response = await http.send(request, follow_redirects=False)
                 response.raise_for_status()
                 payload = response.json()
             except (httpx.HTTPError, ValueError):
-                return None
-            if not isinstance(payload, dict):
-                return None
-            if payload.get("code") == 12006:
-                return False
-            data = payload.get("data")
-            if payload.get("code") == 0 and isinstance(data, dict):
-                root = data.get("root")
-                if (isinstance(root, dict) and str(root.get("rpid")) == rpid
-                        and str(root.get("mid")) == uid and str(root.get("oid")) == str(aid)):
-                    return True
-            return None
+                return {}
+            return payload if isinstance(payload, dict) else {}
 
-        public = await lookup(self.public_http)
-        if public is True:
-            return "已确认访客可查到"
-        if public is None:
-            return None
-        credential = self.credential if self.uid == uid else None
-        author = await lookup(self.http, credential) if credential is not None else None
-        if author is True:
-            return "发布账号可查到，公开可见性未确认"
-        if author is False:
-            return "公开可见性未确认，发布账号也查不到"
-        return "公开可见性未确认，发布账号查询未能完成"
+        def matches(row: Any) -> bool:
+            return (isinstance(row, dict) and str(row.get("rpid")) == rpid
+                    and str(row.get("mid")) == uid and str(row.get("oid")) == str(aid))
+
+        def latest(payload: Dict[str, Any]) -> Optional[list]:
+            data = payload.get("data")
+            if payload.get("code") != 0 or not isinstance(data, dict):
+                return None
+            cursor, rows = data.get("cursor"), data.get("replies")
+            if not isinstance(cursor, dict) or cursor.get("mode") != 2 or not isinstance(rows, list):
+                return None
+            if any(not isinstance(r, dict) or str(r.get("oid")) != str(aid) for r in rows):
+                return None
+            return rows
+
+        guest = await read()
+        if guest.get("code") == 12002:
+            return Visibility.CLOSED
+        rows = latest(guest)
+        if rows is None:
+            return Visibility.UNKNOWN
+        if any(matches(r) for r in rows):
+            return Visibility.LISTED
+
+        detail = await read(detail=True)
+        if detail.get("code") == 12002:
+            return Visibility.CLOSED
+        if detail.get("code") == 12006:
+            own = await read(detail=True, author=True)
+            if own.get("code") == 12006:
+                return Visibility.MISSING
+            if own.get("code") == 0 and isinstance(own.get("data"), dict) and matches(own["data"].get("root")):
+                return Visibility.AUTHOR
+            return Visibility.UNKNOWN
+        if detail.get("code") != 0 or not isinstance(detail.get("data"), dict):
+            return Visibility.UNKNOWN
+        root = detail["data"].get("root")
+        if not matches(root):
+            return Visibility.UNKNOWN
+        times = [r.get("ctime") for r in rows]
+        posted = root.get("ctime")
+        if not times or not isinstance(posted, int) or not all(type(t) is int and t > 0 for t in times):
+            return Visibility.LOCATED
+        if min(times) > posted:
+            return Visibility.OLDER
+        # 两份列表除目标评论外的次序也必须相同，排除翻页、刷新或其他排序差异。
+        own_rows = latest(await read(author=True))
+        if own_rows and any(matches(r) for r in own_rows):
+            other_ids = [r.get("rpid") for r in own_rows if not matches(r)]
+            if all(other_ids) and other_ids == [r.get("rpid") for r in rows]:
+                return Visibility.DIFFERENT
+        return Visibility.LOCATED
 
     async def publish_reply(self, message: IncomingReply, text: str, can_send: Callable[[], bool]) -> str:
         item = VideoItem(message.bvid, message.aid, "", "", "", 0)

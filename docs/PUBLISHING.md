@@ -7,21 +7,21 @@
 - 公开仓库：`https://github.com/namchengwuqiu/bilibili_autopilot`。如果采用其他地址，请同步修改清单、README 和市场登记文案。
 - 作者：sakura桜花（`namchengwuqiu`）。
 - 插件 ID：`local.bilibili-autopilot`，保持不变。修改 ID 会改变配置、账号数据目录及 WebUI 路由。
-- 首个市场准备版本为 `0.6.0`，当前版本为 `0.8.16`。配置格式版本 `plugin.config_version=0.3.0` 与发行版本用途不同，无需随每次发版修改。
+- 首个市场准备版本为 `0.6.0`，当前版本为 `0.9.0`。配置格式版本 `plugin.config_version=0.3.0` 与发行版本用途不同，无需随每次发版修改。
 
 ## 首次发布
 
 1. 在公开仓库默认分支的根目录提交源码和资源，确保 `_manifest.json`、`plugin.py`、`README.md`、`LICENSE` 都位于根目录。
-2. 运行 `python scripts/validate_release.py --tag v0.8.16`。在安装 `requirements.txt` 所列依赖后，运行 `python scripts/run_tests.py`。
+2. 运行 `python scripts/validate_release.py --tag v0.9.0`。在安装 `requirements.txt` 所列依赖后，运行 `python scripts/run_tests.py`。
 3. 确认源码仓库不包含 `config.toml`、`config_back/`、登录凭据、二维码、数据库及运行数据。默认示例仅使用 `config.example.toml`。
-4. 创建并推送 `v0.8.16` Tag，GitHub Actions 将执行发布检查和模拟测试，随后创建正式 GitHub Release，并附加插件 ZIP 与 SHA256 文件。
+4. 创建并推送 `v0.9.0` Tag，GitHub Actions 将执行发布检查和模拟测试，随后创建正式 GitHub Release，并附加插件 ZIP 与 SHA256 文件。
 5. 确认 Release 已公开发布，随后按 [市场登记文案](MARKETPLACE_SUBMISSION.md) 在插件中心创建新增插件 Issue。
 6. 等待市场验证、同步及审核收录。只有仓库代码或 Tag 不满足首次登记要求，草稿 Release 也不满足要求。
 
 手动生成用于检查的发布附件：
 
 ```sh
-python scripts/validate_release.py --tag v0.8.16 \
+python scripts/validate_release.py --tag v0.9.0 \
   --archive dist/bilibili-autopilot.zip --notes dist/release-notes.md
 ```
 
@@ -172,3 +172,11 @@ Docker 中运行 293 项隔离测试，291 项通过、2 项按环境条件跳�
 ## 0.8.16 升级与验证
 
 更新并重载插件后，在下一次群分享送达时，直接在同一群追问“刚才发的视频叫什么？”即可核对。小程序卡片使用 QQ 回读的消息编号和发送者写入聊天上下文。MaiBot 从 1.3.13 起支持保留这两项信息。
+
+## 0.9.0 升级与验证
+
+在插件空闲时备份配置和状态库，保留本地配置、登录凭据与最新状态库更新公共文件。重载后自动添加 `comment_checks` 表和索引。现有评论不回填、不补发，原有整楼上限继续生效。配置格式版本仍为 0.3.0。
+
+刷新管理页，核对当前运行状态和「评论发送」记录。旧评论显示「未跟踪」，可手动核对最近一条。新一级评论默认随后台调度分两次核对，详情见 README。连续触发保护后，请核实评论区展示情况，再手动执行 `/bili_auto start`。未知发送结果仍需单独核对。
+
+在 MaiBot 1.4.10 和 SDK 2.23.0 环境验证清单、管理页结构、实际加载和只读查询。运行 `python scripts/run_tests.py` 可在临时数据库中验证自动核对、暂缓与恢复、分用户跟进及卡片回读，不会向平台发送测试评论或群消息。

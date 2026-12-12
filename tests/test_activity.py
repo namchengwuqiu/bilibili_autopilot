@@ -50,6 +50,16 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(comment["text"], "实际提交的评论")
         self.assertEqual(comment["rpid"], "9988")
 
+    def test_checked_visibility_is_account_scoped_and_timestamped(self):
+        self.attempt("sent")
+        with self.store.connect() as db:
+            db.execute("INSERT INTO comment_checks VALUES (?,?,?,?,?,?,?,?)",
+                       ("1", BV, "9988", NOW-1000, 0, NOW-1, "LOCATED", "DIFFERENT"))
+        row = self.query(kind="comments")["records"][0]
+        self.assertEqual(row["public_visibility"], "different")
+        self.assertIn("访客首页未见", row["status_label"])
+        self.assertNotIn("未核对", row["status_label"])
+
     def test_only_confirmed_sent_is_published_including_replies(self):
         statuses = ["sent", "pending", "unknown", "acknowledged", "rejected", "cancelled"]
         for index, status in enumerate(statuses):

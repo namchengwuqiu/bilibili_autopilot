@@ -107,6 +107,19 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         self.plugin.engine.generate.assert_not_awaited()
         self.assertEqual(await self.plugin.autopilot_records(kind="attempts"), records)
 
+    async def test_visibility_overview_and_rows_do_not_query_platform(self):
+        store = self.plugin.engine.store
+        with store.connect() as db:
+            db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?)", ("1", ITEM.bvid, 1, "实际评论", "a", "sent", "9988"))
+            db.execute("INSERT INTO comment_checks VALUES (?,?,?,?,?,?,?,?)",
+                       ("1", ITEM.bvid, "9988", 1, 0, 3000, "LOCATED", "LISTED"))
+        row = (await self.plugin.autopilot_records(kind="attempts"))["rows"][0]
+        self.assertIn("按编号可查", row["visibility"])
+        self.assertIn("最新首页可见", row["visibility"])
+        self.assertIn("#reply9988", row["url"])
+        self.assertIn("最新首页可见", (await self.plugin.autopilot_overview())["visibility"])
+        self.client.comment_visibility.assert_not_awaited()
+
     async def test_page_uses_current_maximum_for_previously_saved_long_wait(self):
         from local_bilibili_autopilot.webui import local_time
         await self.plugin.engine.start()

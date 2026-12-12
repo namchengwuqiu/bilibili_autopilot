@@ -24,11 +24,13 @@ from .client import (
 )
 from .config import AutopilotConfig
 from .models import (
+    Decision,
     DecisionValidationError,
     ModelContentBlockedError,
     ModelResponseError,
     ModelTimeoutError,
     VideoItem,
+    Visibility,
     active_time,
     browse_prompt,
     candidate_selection_prompt,
@@ -43,6 +45,7 @@ from .models import (
     parse_decision,
     parse_reply_decision,
     parse_support,
+    repeats_framing,
     reply_prompt,
     support_prompt,
 )
@@ -141,6 +144,8 @@ class Autopilot:
                 await asyncio.to_thread(self.store.set_pause, False, "")
                 if revision != self._control_revision:
                     return "启动期间已收到暂停，本次启动已取消"
+                if not automatic and stats["visibility_hold"]:
+                    await asyncio.to_thread(self.store.release_visibility_hold, uid, self.clock())
                 self.paused, self.pause_reason = False, ""
                 self.pause_kind = "running"
         if stats["unresolved"]:
@@ -192,7 +197,7 @@ class Autopilot:
             pool = await asyncio.to_thread(self.store.candidates, self.client.uid,
                                           lambda item: not self.filter_item(item, cfg), now,
                                           cfg.browse.backlog_max_items, ready_only=False)
-            if pool and not stats["unresolved"] and stats["views"] < cfg.browse.videos_per_day:
+            if pool and not self.publication_hold(stats) and stats["views"] < cfg.browse.videos_per_day:
                 control = await asyncio.to_thread(self.store.control)
                 account_wait = await asyncio.to_thread(self.store.read_wait, self.client.uid, "account")
                 due = max(min(row["retry_at"] for row in pool),
@@ -242,6 +247,26 @@ class Autopilot:
             raise ReadWaiting(f"读取阶段 {stage} 第{waiting['failures']}次失败，等待至 {when}；{reason}") from None
         await asyncio.to_thread(self.store.read_succeeded, uid, stage)
         return result
+
+    async def check_due_visibility(self) -> bool:
+        """借用现有调度，每轮最多核对一条；不会触发模型、重发或手动解除阻塞。"""
+        cfg = self.get_config().model_copy(deep=True)
+        uid = self.client.uid
+        if (not uid or self.lock.locked() or not self.may_publish() or not cfg.comment.track_visibility):
+            return False
+        async with self.lock:
+            row = await asyncio.to_thread(self.store.due_check, uid, self.clock())
+            if not row or self.client.uid != uid or not self.may_publish() or self.get_config() != cfg:
+                return False
+            try:
+                result = await asyncio.wait_for(self.client.comment_visibility(row["bvid"], row["rpid"], uid), 16)
+            except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
+                result = Visibility.UNKNOWN
+            if self.client.uid != uid or not self.may_publish() or self.get_config() != cfg:
+                return False
+            return await asyncio.to_thread(
+                self.store.record_check, row, result, self.clock(), cfg.comment.visibility_pause_after
+            )
 
     async def reply_round(self, preview: bool = False) -> str:
         if self.lock.locked():
@@ -309,8 +334,10 @@ class Autopilot:
             ):
                 lines.append("跟进回复发送额度已满或仍在发送间隔中，待处理消息已保留")
                 break
-            count = await asyncio.to_thread(self.store.reply_thread_count, uid, message.root_rpid)
-            if count >= cfg.replies.per_thread:
+            blocked = await asyncio.to_thread(
+                self.store.reply_limit, uid, message, cfg.replies.per_thread, cfg.replies.per_user_per_thread
+            )
+            if blocked:
                 await asyncio.to_thread(
                     self.store.decide_reply,
                     uid,
@@ -319,7 +346,7 @@ class Autopilot:
                     self.clock(),
                     "skipped",
                     "",
-                    "该讨论已达到跟进次数上限",
+                    "该讨论已达到跟进次数上限" if blocked == "thread_limit" else "对该网友已达到本楼跟进次数上限",
                 )
                 continue
             if any(
@@ -337,7 +364,7 @@ class Autopilot:
                     "讨论命中屏蔽关键词",
                 )
                 continue
-            history = await asyncio.to_thread(self.store.conversation, uid, message.root_rpid)
+            history = await asyncio.to_thread(self.store.conversation, uid, message)
             content = await asyncio.to_thread(self.store.content_context, uid, message.bvid, self.clock())
             prompt = reply_prompt(
                 message,
@@ -443,6 +470,7 @@ class Autopilot:
                 cfg.replies.min_interval_seconds,
                 cfg.replies.per_thread,
                 cfg.comment.similarity_threshold,
+                cfg.replies.per_user_per_thread,
             )
             if reserved != "reserved":
                 await asyncio.to_thread(
@@ -641,6 +669,8 @@ class Autopilot:
 
     def publication_hold(self, stats: Dict[str, Any]) -> str:
         if not stats["unresolved"]:
+            if stats.get("visibility_hold"):
+                return "连续多条评论展示异常，仅暂缓一级评论。核对记录后手动 start 恢复"
             return ""
         return (
             "发送结果待核对：" + "、".join(stats["unresolved"])
@@ -878,6 +908,7 @@ class Autopilot:
         preview: bool,
         candidate_only: bool,
     ) -> tuple[Optional[Any], Any, str]:
+        recent = [] if candidate_only else await asyncio.to_thread(self.store.recent_comments, uid)
         prompt = decision_prompt(
             item,
             evidence,
@@ -885,9 +916,15 @@ class Autopilot:
             interests=cfg.browse.interests,
             extra_style=cfg.model.extra_style,
             max_chars=cfg.comment.max_chars,
-            candidate_only=candidate_only,
+            candidate_only=candidate_only, recent_comments=recent,
         )
         try:
+
+            def parse_comment(raw: str) -> Decision:
+                decision = parse_decision(raw, evidence, cfg.comment.max_chars, candidate_only=candidate_only)
+                if decision.should_comment and recent and repeats_framing(decision.comment, recent):
+                    return Decision(False, decision.interest, "", "近期多次使用同一开头或结尾，本次不发言", "")
+                return decision
 
             async def review_comment(d: Any, deadline: float) -> Any:
                 nonlocal evidence
@@ -936,7 +973,7 @@ class Autopilot:
             decision = await self._model_decision(
                 prompt,
                 cfg,
-                lambda raw: parse_decision(raw, evidence, cfg.comment.max_chars, candidate_only=candidate_only),
+                parse_comment,
                 preview,
                 lambda d: not candidate_only and d.should_comment and d.interest >= cfg.comment.min_interest,
                 review_comment,
@@ -1079,7 +1116,7 @@ class Autopilot:
             await asyncio.to_thread(self.store.finish, uid, item.bvid, "unknown")
             await self.record(uid, item, mode, "unknown", detail)
             raise UnknownPublish(f"{item.bvid} 的评论结果待核对，不会自动重试") from None
-        await asyncio.to_thread(self.store.finish, uid, item.bvid, "sent", rpid)
+        await asyncio.to_thread(self.store.finish, uid, item.bvid, "sent", rpid, track=cfg.comment.track_visibility)
         await self.record(uid, item, mode, "sent", detail)
         return "sent", f"{item.bvid} 已提交评论（rpid={rpid}）：{decision.comment}"
 
@@ -1125,7 +1162,7 @@ class Autopilot:
 
         persona = await self.get_persona()
         control = await asyncio.to_thread(self.store.control)
-        comment_only = bool(pool and not stats["unresolved"] and not until
+        comment_only = bool(pool and not self.publication_hold(stats) and not until
                             and float(control.get("candidate_check:" + uid, "0")) <= self.clock())
         if comment_only:
             items, message = await self._select_candidate_item(uid, cfg, pool, persona)
@@ -1197,7 +1234,7 @@ class Autopilot:
             latest = await asyncio.to_thread(self.store.stats, uid,
                                             local_day_start(self.clock(), cfg.browse.timezone))
             candidate_only = mode == "publish" and (
-                bool(latest["unresolved"]) or bool(self.comment_cooldown(latest, cfg))
+                bool(self.publication_hold(latest)) or bool(self.comment_cooldown(latest, cfg))
                 or latest["attempts"] >= cfg.comment.per_day
             )
             decision, evidence, error_line = await self._evaluate_video(
@@ -1250,7 +1287,7 @@ class Autopilot:
                 quota_full = latest["attempts"] >= cfg.comment.per_day
                 until = max(next_local_day(self.clock(), cfg.browse.timezone) if quota_full else 0,
                             latest["last_attempt"] + cfg.comment.min_interval_seconds,
-                            self.clock() + cfg.browse.interval_seconds if latest["unresolved"] else 0)
+                            self.clock() + cfg.browse.interval_seconds if self.publication_hold(latest) else 0)
                 fields = json.loads(detail)
                 fields.update(video=asdict(item),
                               decision_reason=decision.reason, comment="", candidate_only=True,
