@@ -1,8 +1,9 @@
 """串行自主浏览流程；模型仅产生结构化判断，发布控制由程序执行。"""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional
 from zoneinfo import ZoneInfo
 
 import asyncio
@@ -64,7 +65,10 @@ async def generate_decision(
         raise asyncio.TimeoutError
     if generate_validated is None:
         return parse(await asyncio.wait_for(generate(prompt, cfg), timeout=budget))
-    return await asyncio.wait_for(generate_validated(prompt, cfg, parse=parse, budget=budget), timeout=budget)
+    # generate_validated 内部按 budget 严格控制各候选截止时间；外层预留小幅余量，
+    # 避免候选间持久化模型统计的数毫秒开销误触发 CancelledError 砍断最后一个候选。
+    outer_timeout = budget + min(2.0, max(0.2, budget * 0.1))
+    return await asyncio.wait_for(generate_validated(prompt, cfg, parse=parse, budget=budget), timeout=outer_timeout)
 
 
 class ReadWaiting(Exception):
@@ -91,6 +95,7 @@ class Autopilot:
         self.review = review
         self.generate_validated = generate_validated
         self._selected_bvids: List[str] = []
+        self._in_scheduled_tick = False
         self.lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
         self._control_revision = 0
@@ -121,6 +126,16 @@ class Autopilot:
         async with self._control_lock:
             await asyncio.to_thread(self.store.set_pause, True, reason, kind)
 
+    @contextmanager
+    def scheduled_tick(self) -> Iterator[None]:
+        """标记当前 round 由后台调度循环触发，固定间隔模式下遵守持久化间隔。"""
+        previous = self._in_scheduled_tick
+        self._in_scheduled_tick = True
+        try:
+            yield
+        finally:
+            self._in_scheduled_tick = previous
+
     async def start(self, automatic: bool = False) -> str:
         cfg = self.get_config().model_copy(deep=True)
         if not cfg.plugin.enabled:
@@ -132,6 +147,7 @@ class Autopilot:
         async with self.lock:
             if automatic and self.paused and self.pause_kind not in {"initial", "login", "disabled"}:
                 return "当前为手动或异常暂停，请使用 start 恢复"
+            was_paused = self.paused
             revision = self._control_revision
             uid = await self._read("account", self.client.check_account, cfg)
             # 检查账号期间可能收到管理员 pause；自动启动不能覆盖这个更新。
@@ -144,12 +160,18 @@ class Autopilot:
                 await asyncio.to_thread(self.store.set_pause, False, "")
                 if revision != self._control_revision:
                     return "启动期间已收到暂停，本次启动已取消"
-                if not automatic and stats["visibility_hold"]:
+                released_hold = False
+                # 原本处于暂停且同时有展示保护时，首次手动 start 仅恢复浏览与跟进；
+                # 已运行状态下再次手动 start 才解除一级评论展示保护，避免误解保护。
+                if not automatic and not was_paused and stats["visibility_hold"]:
                     await asyncio.to_thread(self.store.release_visibility_hold, uid, self.clock())
+                    released_hold = True
                 self.paused, self.pause_reason = False, ""
                 self.pause_kind = "running"
         if stats["unresolved"]:
             return "已恢复浏览；" + self.publication_hold(stats)
+        if stats["visibility_hold"] and not released_hold:
+            return "已恢复浏览；" + self.publication_hold(stats) + "（再次执行 start 可解除一级评论暂缓）"
         if cfg.browse.autonomous_enabled:
             return "已进入自主模式，由麦麦决定这次刷不刷 B 站；" + (
                 "有合适内容时允许发表评论" if cfg.comment.publish_enabled else "评论仅预览，不会发布"
@@ -180,45 +202,94 @@ class Autopilot:
     async def next_check_delay(self) -> float:
         cfg = self.get_config()
         now = self.clock()
+        next_vis = 0.0
+        if (
+            not self.paused
+            and cfg.plugin.enabled
+            and cfg.comment.publish_enabled
+            and cfg.comment.track_visibility
+            and self.client.uid
+        ):
+            next_vis = await asyncio.to_thread(self.store.next_check_time, self.client.uid, now)
         if not self.paused and not self.active(cfg):
             wake_at = next_active_time(now, cfg.browse.timezone, cfg.browse.active_start_hour, cfg.browse.active_end_hour)
-            return min(3600, max(1, wake_at - now))
-        delay = cfg.browse.interval_seconds
-        if not self.paused and cfg.browse.autonomous_enabled and self.active(cfg):
+            delay = min(3600, max(1, wake_at - now))
+            if next_vis:
+                delay = min(delay, max(1, next_vis - now))
+            return delay
+        waits = await asyncio.to_thread(self.store.recoveries, self.client.uid)
+        wait_by_stage = {w["stage"]: w["retry_at"] for w in waits if w["retry_at"] > now}
+        account_retry = wait_by_stage.get("account", 0.0)
+        rec_retry = wait_by_stage.get("recommendations", 0.0)
+        reply_retry = wait_by_stage.get("replies", 0.0)
+        if self.paused or not cfg.plugin.enabled:
+            delay = cfg.browse.interval_seconds
+            if (
+                self.paused
+                and cfg.plugin.enabled
+                and cfg.browse.auto_start
+                and self.client.uid
+                and self.pause_kind in {"initial", "login", "disabled"}
+                and account_retry > now
+            ):
+                delay = min(delay, max(1, account_retry - now))
+            return delay
+        # 活动时段按任务独立计算截止时间：单任务对其依赖阶段的退避取最大值，
+        # 不同任务之间再取最小值，既避免读取退避期间每秒空转，也不阻塞其他正常任务。
+        browse_backoff = max(account_retry, rec_retry)
+        control: Optional[Dict[str, str]] = None
+        if cfg.browse.autonomous_enabled:
             choice = await asyncio.to_thread(self.store.latest_browse_decision, self.client.uid)
             if choice and self.next_check_time(choice, cfg) > now:
-                delay = max(1, self.next_check_time(choice, cfg) - now)
-        if not self.paused and cfg.replies.enabled and self.client.uid and self.active(cfg):
+                browse_due = max(self.next_check_time(choice, cfg), browse_backoff)
+            elif browse_backoff > now:
+                browse_due = browse_backoff
+            else:
+                browse_due = now + cfg.browse.interval_seconds
+        else:
+            last_fixed = 0.0
+            if self.client.uid:
+                control = await asyncio.to_thread(self.store.control)
+                last_fixed = float(control.get("fixed_browse:" + self.client.uid, "0"))
+            if last_fixed > 0 and last_fixed + cfg.browse.interval_seconds > now:
+                browse_due = max(last_fixed + cfg.browse.interval_seconds, browse_backoff)
+            elif browse_backoff > now:
+                browse_due = browse_backoff
+            else:
+                browse_due = now + cfg.browse.interval_seconds
+        delay = max(1, browse_due - now)
+        if cfg.replies.enabled and self.client.uid:
             last = await asyncio.to_thread(self.store.last_reply_check, self.client.uid)
-            delay = min(delay, max(1, last + cfg.replies.interval_seconds - now))
-        if (not self.paused and cfg.comment.publish_enabled and self.client.uid and self.active(cfg)):
+            reply_due = max(last + cfg.replies.interval_seconds, account_retry, reply_retry)
+            delay = min(delay, max(1, reply_due - now))
+        if cfg.comment.publish_enabled and self.client.uid:
             stats = await asyncio.to_thread(self.store.stats, self.client.uid,
                                            local_day_start(now, cfg.browse.timezone))
             pool = await asyncio.to_thread(self.store.candidates, self.client.uid,
                                           lambda item: not self.filter_item(item, cfg), now,
                                           cfg.browse.backlog_max_items, ready_only=False)
             if pool and not self.publication_hold(stats) and stats["views"] < cfg.browse.videos_per_day:
-                control = await asyncio.to_thread(self.store.control)
-                account_wait = await asyncio.to_thread(self.store.read_wait, self.client.uid, "account")
+                if control is None:
+                    control = await asyncio.to_thread(self.store.control)
                 due = max(min(row["retry_at"] for row in pool),
                           float(control.get("candidate_check:" + self.client.uid, "0")),
                           stats["last_attempt"] + cfg.comment.min_interval_seconds if stats["last_attempt"] else 0,
                           next_local_day(now, cfg.browse.timezone) if stats["attempts"] >= cfg.comment.per_day else 0,
-                          account_wait["retry_at"] if account_wait else 0)
+                          account_retry)
                 delay = min(delay, max(1, due - now))
-        waits = await asyncio.to_thread(self.store.recoveries, self.client.uid)
-        waits = [w for w in waits if w["retry_at"] > now and (w["stage"] != "replies" or cfg.replies.enabled)]
-        if waits:
-            # 未到期的回复轮次不能把退避等待变成每秒空转。
-            delay = min(delay, max(1, min(w["retry_at"] for w in waits) - now))
+        if next_vis:
+            delay = min(delay, max(1, next_vis - now))
         return delay
 
-    async def _read(self, stage: str, operation: Callable[[], Awaitable[Any]], cfg: AutopilotConfig) -> Any:
-        uid = self.client.uid
-        waiting = await asyncio.to_thread(self.store.read_wait, uid, stage)
+    async def _ensure_read_ready(self, stage: str, cfg: AutopilotConfig) -> None:
+        waiting = await asyncio.to_thread(self.store.read_wait, self.client.uid, stage)
         if waiting and waiting["retry_at"] > self.clock():
             when = datetime.fromtimestamp(waiting["retry_at"], ZoneInfo(cfg.browse.timezone)).strftime("%m-%d %H:%M:%S")
             raise ReadWaiting(f"读取阶段 {stage} 等待至 {when}；{waiting['reason']}")
+
+    async def _read(self, stage: str, operation: Callable[[], Awaitable[Any]], cfg: AutopilotConfig) -> Any:
+        uid = self.client.uid
+        await self._ensure_read_ready(stage, cfg)
         try:
             result = await operation()
         except asyncio.CancelledError:
@@ -248,21 +319,25 @@ class Autopilot:
         await asyncio.to_thread(self.store.read_succeeded, uid, stage)
         return result
 
+    def _can_track_visibility(self) -> bool:
+        cfg = self.get_config().model_copy(deep=True)
+        return cfg.plugin.enabled and cfg.comment.publish_enabled and not self.paused and cfg.comment.track_visibility
+
     async def check_due_visibility(self) -> bool:
-        """借用现有调度，每轮最多核对一条；不会触发模型、重发或手动解除阻塞。"""
+        """借用现有调度，每轮最多核对一条；纯只读核对，不受活动时段限制，不触发模型或重发。"""
         cfg = self.get_config().model_copy(deep=True)
         uid = self.client.uid
-        if (not uid or self.lock.locked() or not self.may_publish() or not cfg.comment.track_visibility):
+        if not uid or self.lock.locked() or not self._can_track_visibility():
             return False
         async with self.lock:
             row = await asyncio.to_thread(self.store.due_check, uid, self.clock())
-            if not row or self.client.uid != uid or not self.may_publish() or self.get_config() != cfg:
+            if not row or self.client.uid != uid or not self._can_track_visibility() or self.get_config() != cfg:
                 return False
             try:
                 result = await asyncio.wait_for(self.client.comment_visibility(row["bvid"], row["rpid"], uid), 16)
             except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
                 result = Visibility.UNKNOWN
-            if self.client.uid != uid or not self.may_publish() or self.get_config() != cfg:
+            if self.client.uid != uid or not self._can_track_visibility() or self.get_config() != cfg:
                 return False
             return await asyncio.to_thread(
                 self.store.record_check, row, result, self.clock(), cfg.comment.visibility_pause_after
@@ -311,6 +386,8 @@ class Autopilot:
         if not own:
             await asyncio.to_thread(self.store.set_reply_check, uid, self.clock())
             return "暂无本插件已提交成功的评论，收到回复后才能跟进"
+        # 回复接口仍在退避期时先跳过，避免每次其他任务唤醒都重复查询账号接口。
+        await self._ensure_read_ready("replies", cfg)
         await self._read("account", self.client.check_account, cfg)
         since = self.clock() - cfg.replies.max_age_hours * 3600
         messages = await self._read("replies", lambda: self.client.incoming_replies(own, since), cfg)
@@ -321,6 +398,7 @@ class Autopilot:
         mode = "preview" if preview or not cfg.comment.publish_enabled else "publish"
         pending = await asyncio.to_thread(self.store.pending_replies, uid, mode, since, self.clock())
         lines: List[str] = []
+        persona: Optional[str] = None
         for message in pending:
             if not self.get_config().plugin.enabled or (not preview and (self.paused or not self.active(cfg))):
                 break
@@ -366,9 +444,11 @@ class Autopilot:
                 continue
             history = await asyncio.to_thread(self.store.conversation, uid, message)
             content = await asyncio.to_thread(self.store.content_context, uid, message.bvid, self.clock())
+            if persona is None:
+                persona = await self.get_persona()
             prompt = reply_prompt(
                 message,
-                persona=await self.get_persona(),
+                persona=persona,
                 extra_style=cfg.model.extra_style,
                 max_chars=cfg.comment.max_chars,
                 history=history,
@@ -714,11 +794,6 @@ class Autopilot:
                 self.last_result = self.pause_reason
             return self.last_result
 
-    async def _generate_model(self, prompt: Any, cfg: AutopilotConfig) -> str:
-        # 单模型时限由生成器执行；外层只限制整组候选的总等待时间。
-        timeout = cfg.model.timeout_seconds * len(cfg.model.attempts()) + 5
-        return await asyncio.wait_for(self.generate(prompt, cfg), timeout=timeout)
-
     async def _check_support(
         self, text: str, evidence: Dict[str, Any], cfg: AutopilotConfig, deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
@@ -746,10 +821,12 @@ class Autopilot:
         should_review: Optional[Callable[[Any], bool]] = None,
         check: Optional[Callable[[Any, float], Awaitable[Any]]] = None,
     ) -> Any:
+        budget = cfg.model.decision_budget_seconds
+        outer_timeout = budget + min(2.0, max(0.2, budget * 0.1))
         return await asyncio.wait_for(
             self._decision_steps(prompt, cfg, parse, preview, should_review, check,
-                                 asyncio.get_running_loop().time() + cfg.model.decision_budget_seconds),
-            timeout=cfg.model.decision_budget_seconds,
+                                 asyncio.get_running_loop().time() + budget),
+            timeout=outer_timeout,
         )
 
     async def _decision_steps(
@@ -762,10 +839,15 @@ class Autopilot:
         check: Optional[Callable[[Any, float], Awaitable[Any]]],
         deadline: float,
     ) -> Any:
+        loop = asyncio.get_running_loop()
         for attempt in range(2):
-            raw = await self._generate_model(prompt, cfg)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
             try:
-                decision = parse(raw)
+                decision = await generate_decision(
+                    prompt, cfg, parse, remaining, self.generate, self.generate_validated,
+                )
                 if should_review is not None and check is not None and should_review(decision):
                     if self.get_config() != cfg or (not preview and (self.paused or not self.active(cfg))):
                         raise DecisionValidationError("cancelled", "正文复核前已暂停或配置发生变化")
@@ -872,6 +954,13 @@ class Autopilot:
                 await asyncio.to_thread(self.store.set_meta, turn_key, str(turn + 1))
             if self.paused or not self.get_config().plugin.enabled or self.get_config() != cfg or not self.active(cfg):
                 return None, "读取推荐期间已暂停或配置、活动时段变化，本轮不浏览"
+            if not candidates:
+                now = self.clock()
+                reason = "当前推荐中没有符合条件的新视频，稍后再看"
+                await asyncio.to_thread(
+                    self.store.record_browse_decision, uid, now, False, reason, now + cfg.browse.interval_seconds
+                )
+                return None, reason
             if not await self._want_to_browse(uid, cfg, stats, persona, candidates):
                 return None, self.last_result
             by_id = {item.bvid: item for item in candidates}
@@ -879,7 +968,14 @@ class Autopilot:
             if self.paused or not self.get_config().plugin.enabled or self.get_config() != cfg or not self.active(cfg):
                 return None, "自主判断期间已暂停或配置、活动时段变化，本轮不浏览"
         if items is None:
+            if not preview and not cfg.browse.autonomous_enabled and self._in_scheduled_tick:
+                control = await asyncio.to_thread(self.store.control)
+                last_fixed = float(control.get("fixed_browse:" + uid, "0"))
+                if last_fixed > 0 and self.clock() < last_fixed + cfg.browse.interval_seconds:
+                    return None, "尚未到下次固定间隔浏览时间"
             items = await self._read("recommendations", self.client.recommended, cfg)
+            if not preview and not cfg.browse.autonomous_enabled:
+                await asyncio.to_thread(self.store.set_meta, "fixed_browse:" + uid, str(self.clock()))
             items = saved + [item for item in items if item.bvid not in {v.bvid for v in saved}]
         # 有积压时保留新内容机会。单视频轮次交替，其余轮次最多给积压一半位置。
         chosen = list(items)
@@ -1130,6 +1226,7 @@ class Autopilot:
         day_start = local_day_start(self.clock(), cfg.browse.timezone)
         stats = await asyncio.to_thread(self.store.stats, uid, day_start)
         mode = "publish" if cfg.comment.publish_enabled and not preview else "preview"
+        hold = mode == "publish" and bool(self.publication_hold(stats))
         cooling = mode == "publish" and bool(self.comment_cooldown(stats, cfg))
         quota_full = mode == "publish" and stats["attempts"] >= cfg.comment.per_day
         until = max(
@@ -1149,15 +1246,21 @@ class Autopilot:
         if mode == "publish":
             pool = await asyncio.to_thread(
                 self.store.candidates, uid, eligible, self.clock(),
-                cfg.browse.backlog_max_items, ready_only=not until,
+                cfg.browse.backlog_max_items, ready_only=not (until or hold),
             )
-        if until:
+        if until or hold:
+            now = self.clock()
+            check_at = until or now
             available = sum(
-                row["retry_at"] <= until and (not row["expires_at"] or row["expires_at"] > until)
+                (not until or row["retry_at"] <= until)
+                and (not row["expires_at"] or row["expires_at"] > check_at)
                 for row in pool
             )
             if available >= min(CANDIDATE_REFILL_THRESHOLD, cfg.browse.backlog_max_items):
-                reason = "今日评论额度已用完" if quota_full else "评论冷却中"
+                if hold:
+                    reason = "发送结果待核对" if stats["unresolved"] else "一级评论暂缓中"
+                else:
+                    reason = "今日评论额度已用完" if quota_full else "评论冷却中"
                 return f"{reason}，候选池已有 {available} 条可用视频，暂缓分析新视频"
 
         persona = await self.get_persona()
@@ -1227,7 +1330,8 @@ class Autopilot:
             ):
                 reason = "视频内容命中屏蔽关键词"
             if reason or len(evidence.text.strip()) < 30:
-                reason = reason or "缺少足够的摘要或字幕（多 P 视频暂时跳过）"
+                if not reason:
+                    reason = "多 P 视频暂时跳过" if evidence.source == "multi_part" else "缺少足够的摘要或字幕"
                 await self.record(uid, item, mode, "skipped", reason)
                 lines.append(f"{item.bvid} 跳过：{reason}")
                 continue

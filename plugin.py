@@ -8,6 +8,7 @@ import base64
 import contextlib
 import json
 import re
+import sqlite3
 import time
 
 import httpx
@@ -15,8 +16,8 @@ import httpx
 from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.types import HookMode, HookOrder
 
-from .activity import HistoryHandoff, is_activity_question, query_activity, reply_message_key
-from .client import BiliClient, LoginRequired, PlatformError
+from .activity import HistoryHandoff, activity_query, query_activity, reply_message_key
+from .client import BiliClient, LoginRequired, PlatformError, visibility_request_timeout
 from .config import AutopilotConfig
 from .engine import Autopilot, ReadWaiting, generate_decision
 from .miniapp import BILI_ARK_COMMAND, build_bili_ark_request, parse_bili_ark_response, validate_bili_ark
@@ -55,6 +56,14 @@ HELP = (
 _Result = TypeVar("_Result")
 
 
+def _database_busy(exc: sqlite3.OperationalError) -> bool:
+    # SQLite 扩展错误码的低 8 位是主错误码。Python 3.10 没有 sqlite_errorcode。
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return str(exc).lower().startswith(("database is locked", "database table is locked", "database schema is locked"))
+
+
 async def _finish_store_operation(operation: Awaitable[_Result]) -> _Result:
     # 取消调度协程不会停止 SQLite 工作线程，卸载前应等当前数据库操作关闭连接。
     worker = asyncio.ensure_future(operation)
@@ -67,6 +76,7 @@ async def _finish_store_operation(operation: Awaitable[_Result]) -> _Result:
 
 class BilibiliAutopilotPlugin(MaiBotPlugin):
     config_model = AutopilotConfig
+    MANUAL_VISIBILITY_TOTAL_BUDGET = 8.0
 
     def __init__(self) -> None:
         super().__init__()
@@ -76,6 +86,7 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         self._share_targets = "未配置群号，不分享"
         self._scheduler: Optional[asyncio.Task] = None
         self._job: Optional[asyncio.Task] = None
+        self._store_tasks: set[asyncio.Task[Any]] = set()
         self._wake = asyncio.Event()
         self._login_qr = ""
         self._job_action = ""
@@ -83,6 +94,24 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         self._last_operation_ok = True
         self._history_handoff = HistoryHandoff()
         self._last_prune = 0.0
+
+    def _track_store_task(self, task: asyncio.Task[Any]) -> None:
+        self._store_tasks.add(task)
+
+        def cleanup(done: asyncio.Task[Any]) -> None:
+            self._store_tasks.discard(done)
+            if not done.cancelled():
+                with contextlib.suppress(Exception):
+                    done.exception()
+
+        task.add_done_callback(cleanup)
+
+    async def _run_store_with_timeout(self, func: Callable[..., _Result], *args: Any, timeout: float) -> _Result:
+        if timeout <= 0:
+            raise asyncio.TimeoutError
+        task = asyncio.create_task(asyncio.to_thread(func, *args))
+        self._track_store_task(task)
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
 
     async def on_load(self) -> None:
         data_dir = Path(self.ctx.paths.data_dir)
@@ -122,6 +151,10 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             if task is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+        # 等待已超时返回但仍在后台线程执行中的 SQLite 读取结束，避免卸载后残留连接。
+        for task in list(self._store_tasks):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await task
         if self.client is not None:
             await self.client.close()
 
@@ -151,22 +184,24 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             return {"action": "continue"}
         session = str(kwargs.get("session_id") or "")
         message_id = str(kwargs.get("reply_message_id") or "")
-        prompt = self._history_handoff.prompt(session, message_id, self.client.uid)
+        match_text = str(kwargs.get("match_text") or "")
+        prompt = self._history_handoff.prompt(session, message_id, self.client.uid, match_text=match_text)
         turn = self._history_handoff.turns.get(session)
         if (not prompt and self.engine is not None and turn is not None
-                and turn.revision == 0 and turn.anchor == reply_message_key(message_id)
-                and is_activity_question(turn.question)):
+                and turn.revision == 0 and self._history_handoff.matches(turn, message_id, match_text)
+                and (query := activity_query(turn.question)) is not None):
             # Planner 可能复用上下文里的旧查询而不再调用工具。回复前补一次只读本地查询，
             # 避免只交接“本轮刚执行工具”的结果；不请求 B 站，也不额外调用模型。
             uid = self.client.uid
             token = self._history_handoff.begin(session)
             result = await asyncio.to_thread(
                 query_activity, self.engine.store, uid, now=self.engine.clock(),
-                timezone=self.config.browse.timezone, days=1 if re.search(r"今天|刚才|刚刚", turn.question) else 7,
+                timezone=self.config.browse.timezone, query=query,
+                days=1 if re.search(r"今天|刚才|刚刚", turn.question) else 7,
             )
             if self.client.uid == uid and self.config.plugin.enabled:
                 self._history_handoff.remember(session, token, uid, result)
-                prompt = self._history_handoff.prompt(session, message_id, uid)
+                prompt = self._history_handoff.prompt(session, message_id, uid, match_text=match_text)
                 self.ctx.logger.info("B站历史交接：回复前已刷新本地记录 records=%s", len(result["records"]))
         if not prompt:
             turn = self._history_handoff.turns.get(session)
@@ -232,7 +267,7 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             raise ValueError("无法读取麦麦人设配置")
         return "\n".join(str(profile.get(key, "")) for key in ("personality", "reply_style"))
 
-    FAST_STAGES = frozenset({"browse_decision", "select_candidate", "evidence_review"})
+    FAST_STAGES = frozenset({"browse_decision", "candidate", "select_candidate", "evidence_review"})
 
     async def _generate(self, prompt: Any, cfg: AutopilotConfig) -> str:
         return await self._generate_candidates(prompt, cfg)
@@ -256,8 +291,11 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise ModelTimeoutError("模型判断总时限已到")
-                # 未用完的时间交给后续候选；首个模型卡住也要给主任务留出调用机会。
-                timeout = min(timeout, remaining / (len(attempts) - index))
+                left_attempts = len(attempts) - index
+                # 最后一个候选拿走全部剩余预算；存在后续候选时优先给当前候选约 65%（3+ 候选时按比例），
+                # 既避免快速任务被拦腰折半误超时，也为回退主模型留足至少 35% 兜底时间。
+                share = remaining if left_attempts == 1 else remaining * min(0.65, max(0.35, 1.3 / left_attempts))
+                timeout = min(timeout, share)
             started = time.monotonic()
             outcome, reported_usage = "failed", {}
             try:
@@ -320,10 +358,12 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                 reason = "调用超时"
             finally:
                 if self.engine is not None:
-                    await asyncio.to_thread(
-                        self.engine.store.model_call,
-                        self.client.uid if self.client is not None else "",
-                        stage, time.time(), time.monotonic() - started, outcome, reported_usage,
+                    await _finish_store_operation(
+                        asyncio.to_thread(
+                            self.engine.store.model_call,
+                            self.client.uid if self.client is not None else "",
+                            stage, time.time(), time.monotonic() - started, outcome, reported_usage,
+                        )
                     )
             if index + 1 < len(attempts):
                 self.ctx.logger.warning(
@@ -572,7 +612,8 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                         self.ctx.logger.warning("B站连续多条评论展示异常，已暂缓一级评论。请查看插件管理页，核对后手动 start 恢复")
                     if self.config.replies.enabled:
                         await self.engine.reply_round()
-                    result = await self.engine.round()
+                    with self.engine.scheduled_tick():
+                        result = await self.engine.round()
                     # 评论正文和账号凭据仅写入插件私有数据，不进入公共日志。
                     self.ctx.logger.info("B站浏览轮次结束：%s", "已暂停" if self.engine.paused else "完成")
                     del result
@@ -624,6 +665,8 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         snapshot = await asyncio.to_thread(
             self.engine.store.overview_snapshot, uid, now, cfg.browse.timezone,
             local_day_start(now, cfg.browse.timezone),
+            eligible=lambda item: not self.engine.filter_item(item, cfg),
+            backlog_limit=cfg.browse.backlog_max_items,
         )
         stats = snapshot["stats"]
         choice = snapshot["choice"]
@@ -633,11 +676,14 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         visibility = "等待新评论核对" if cfg.comment.track_visibility else "自动跟踪已关闭"
         if check:
             checked_at = local_time(check["checked"], cfg.browse.timezone)
-            visibility = f"{checked_at} {check['bvid']} · {Visibility[check['result']].value}"
+            vis_enum = Visibility.__members__.get(check["result"])
+            vis_label = vis_enum.value if vis_enum is not None else str(check["result"])
+            visibility = f"{checked_at} {check['bvid']} · {vis_label}"
         recoveries = snapshot["recoveries"]
         daily_usage = snapshot["daily_usage"]
         usage = daily_usage[0]
         busy = self._job is not None and not self._job.done()
+        candidate_count = snapshot["candidate_count"]
         return {
             "account": f"{self.client.name}（UID {uid}）" if uid else "尚未登录，可在本页扫码登录",
             "state": "已暂停"
@@ -649,7 +695,7 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                      if stats["unresolved"] else "展示异常，暂缓一级评论，核对后手动 start 恢复"
                      if stats["visibility_hold"] else "允许自动评论") if cfg.comment.publish_enabled else "仅预览评论",
             "visibility": visibility,
-            "candidate_pool": await self.engine.candidate_pool_status(),
+            "candidate_pool": f"{candidate_count} / {cfg.browse.backlog_max_items}；可发送时独立选片，可选择不评论；候选不保证发送",
             "comment_cooldown": (self.engine.publication_hold(stats)
                                  or self.engine.comment_cooldown(stats, cfg) or "已满足发送间隔")
             if cfg.comment.publish_enabled
@@ -712,16 +758,39 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
     @API("autopilot_check_comment", description="只读核对最近一条一级评论当前是否公开可查", version="1")
     async def autopilot_check_comment(self) -> Dict[str, Any]:
         assert self.engine is not None and self.client is not None
+        # 宿主 WebUI 扩展 API 的 RPC 上限为 10 秒；从 API 入口统一计 8 秒总预算
+        # （涵盖查库、网络核对及收尾处理），预留约 2 秒余量给宿主回传，避免触发 504。
+        deadline = time.monotonic() + self.MANUAL_VISIBILITY_TOTAL_BUDGET
         uid = self.client.uid
         if not uid:
             return self._ui_result(False, "尚未登录 B 站账号")
-        row = await asyncio.to_thread(self.engine.store.latest_submitted_comment, uid)
+        try:
+            row = await self._run_store_with_timeout(
+                self.engine.store.latest_submitted_comment,
+                uid,
+                timeout=deadline - time.monotonic(),
+            )
+        except asyncio.TimeoutError:
+            return self._ui_result(False, "读取本地评论记录超时，暂时无法核对公开可见性，请稍后再试")
+        except sqlite3.OperationalError as exc:
+            if not _database_busy(exc):
+                raise
+            return self._ui_result(False, "本地评论数据库正忙，暂时无法核对公开可见性，请稍后再试")
         if row is None or self.client.uid != uid:
             return self._ui_result(False, "当前账号没有可核对的评论编号")
-        try:
-            visibility = await asyncio.wait_for(self.client.comment_visibility(row["bvid"], row["rpid"], uid), 8)
-        except asyncio.TimeoutError:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
             visibility = Visibility.UNKNOWN
+        else:
+            per_request = min(2.5, max(0.2, remaining / 3))
+            try:
+                with visibility_request_timeout(per_request):
+                    visibility = await asyncio.wait_for(
+                        self.client.comment_visibility(row["bvid"], row["rpid"], uid),
+                        timeout=remaining,
+                    )
+            except asyncio.TimeoutError:
+                visibility = Visibility.UNKNOWN
         if self.client.uid != uid:
             return self._ui_result(False, "核对期间 B 站账号已切换，请重新核对")
         sent_at = local_time(row["ts"], self.config.browse.timezone)
@@ -872,7 +941,7 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                     self._job.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await self._job
-                self._job = asyncio.create_task(self._background("logout", stream_id))
+                self._queue_job("logout", stream_id)
                 return await self._respond(stream_id, "已暂停，当前操作结束后将清除本插件登录态")
             if action == "status":
                 return await self._respond(stream_id, await self.engine.status())

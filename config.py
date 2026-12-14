@@ -366,10 +366,10 @@ class ModelSection(PluginConfigBase):
     )
     fast_task: str = Field(
         default="utils",
-        description="Host 中用于浏览意愿、候选选片和正文依据复核的快速模型任务；留空沿用主任务",
+        description="Host 中用于浏览意愿、候选初筛、候选选片和正文依据复核的快速模型任务；留空沿用主任务",
         json_schema_extra={
             "label": "快速判断使用的模型任务",
-            "hint": "默认 utils（工具任务），用于浏览意愿、候选选片和正文依据复核等轻量判断；留空时沿用评论使用的模型任务与候选模型。若快速任务失败会自动回退到主任务。",
+            "hint": "默认 utils（工具任务），用于浏览意愿、候选初筛、候选选片和正文依据复核等轻量判断；留空时沿用评论使用的模型任务与候选模型。若快速任务失败会自动回退到主任务。",
             "placeholder": "utils",
         },
     )

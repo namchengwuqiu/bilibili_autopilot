@@ -358,6 +358,36 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         self.compose.assert_awaited_once()
         self.sharer.compose_card.assert_awaited_once()
 
+    async def test_card_readback_unknown_in_one_group_continues_and_retries_rpc_timeout(self):
+        class RPCTimeout(RuntimeError):
+            code = "E_TIMEOUT"
+
+        self.enable_card(); self.comment_sent()
+        second = "123456"
+        self.cfg.share.qq_group_ids.append(second)
+        self.chat.get_group_streams.return_value = [STREAM, {**STREAM, "group_id": second, "session_id": "second"}]
+        self.send.custom.side_effect = [{"sent": True, "message_id": "card-1"}, {"sent": True, "message_id": "card-2"}]
+        second_calls = 0
+
+        async def read_card(group_id, message_id):
+            nonlocal second_calls
+            if group_id == GROUP:
+                return None  # 第一个群读不到回执 -> unknown，不应阻断第二个群。
+            second_calls += 1
+            if second_calls == 1:
+                raise RPCTimeout("rpc timeout")
+            return {"message_type": "group", "group_id": group_id, "message_id": message_id,
+                    "message": [{"type": "json", "data": {"data": json.dumps(CARD, ensure_ascii=False)}}]}
+
+        self.sharer.read_card = AsyncMock(side_effect=read_card)
+        with patch("local_bilibili_autopilot.sharing.asyncio.sleep", new_callable=AsyncMock):
+            result = await self.sharer.share("1", ITEM)
+        self.assertIn(GROUP, result)
+        self.assertIn(second, result)
+        self.assertEqual(self.send.custom.await_count, 2)
+        self.send.text.assert_awaited_once()
+        self.assertEqual(self.store.latest_share("1")["status"], "sent")
+
     def test_legacy_share_schema_upgrade_preserves_existing_record(self):
         legacy = StateStore(Path(self.temp.name) / "legacy.sqlite3")
         with legacy.connect() as db:

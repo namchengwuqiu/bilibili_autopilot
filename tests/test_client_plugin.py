@@ -176,6 +176,18 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         public = visible
         self.payload = page(target, prior)
         self.assertEqual(await check(), Visibility.DIFFERENT)
+        # 满页（20 条）时，作者列表剔除目标后为 19 条，访客列表顺延补入第 20 条，仍应识别 DIFFERENT。
+        full_others = [dict(target, rpid=7000 + i, ctime=95 - i, mid=2) for i in range(19)]
+        extra_guest = dict(target, rpid=6999, ctime=70, mid=3)
+        listing = page(*full_others, extra_guest)
+        self.payload = page(target, *full_others)
+        self.assertEqual(await check(), Visibility.DIFFERENT)
+        # 未满页时若访客页多出无法用满页顺延解释的尾项（如作者 [目标, A]，访客 [A, B, C]），保持 LOCATED 不误判。
+        listing = page(*full_others[:3])
+        self.payload = page(target, full_others[0])
+        self.assertEqual(await check(), Visibility.LOCATED)
+        # 恢复原先单条 prior 场景继续验证其余状态。
+        listing = page(prior)
         self.payload = page(target, dict(prior, rpid=1234))
         self.assertEqual(await check(), Visibility.LOCATED)
         count = len(self.calls)
@@ -471,6 +483,16 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         for value in ["", " ", "nickname", "qq:", ":12345678", "qq: "]:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 AutopilotConfig.model_validate({"plugin": {"admin_users": [value]}})
+
+    def test_legacy_timeout_and_reply_defaults_remain_backward_compatible(self):
+        cfg = AutopilotConfig()
+        self.assertEqual(cfg.replies.per_user_per_thread, 6)
+        self.assertEqual(cfg.replies.per_thread, 3)
+        # 旧版允许单独调小总预算或关闭润色后调小分享总时限，运行时按 min(...) 截断，不应拒载已有配置。
+        short_model = AutopilotConfig.model_validate({"model": {"decision_budget_seconds": 30}})
+        self.assertEqual(short_model.model.decision_budget_seconds, 30)
+        no_polish = AutopilotConfig.model_validate({"share": {"polish_enabled": False, "total_timeout_seconds": 20}})
+        self.assertEqual(no_polish.share.total_timeout_seconds, 20)
 
     async def test_commands_require_explicit_admin_or_local_operator(self):
         plugin = BilibiliAutopilotPlugin()

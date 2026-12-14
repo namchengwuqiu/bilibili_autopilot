@@ -1,10 +1,12 @@
 """B 站读取和单次评论发布。写请求不交给带自动重试的通用 API 包装器。"""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version as package_version
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import asyncio
@@ -25,6 +27,20 @@ import qrcode
 
 from .models import Evidence, IncomingReply, VideoItem, Visibility, normalized, recommendations, subtitle_time_label
 from .transport import api_transport
+
+
+VISIBILITY_PAGE_SIZE = 20
+_visibility_request_timeout: ContextVar[float] = ContextVar("bilibili_visibility_timeout", default=5.0)
+
+
+@contextmanager
+def visibility_request_timeout(seconds: float) -> Iterator[None]:
+    """限定当前协程内 comment_visibility 单次只读 HTTP 请求的超时时间。"""
+    token = _visibility_request_timeout.set(seconds)
+    try:
+        yield
+    finally:
+        _visibility_request_timeout.reset(token)
 
 
 READ_NETWORK_ERRORS = (asyncio.TimeoutError, httpx.TimeoutException, httpx.NetworkError)
@@ -128,10 +144,13 @@ def select_subtitles(rows: List[Dict[str, Any]], max_chars: int, topic: str = ""
         return "", []
     terms = {normalized(topic[i : i + 2]) for i in range(max(0, len(topic) - 1))}
     terms.discard("")
-    score = lambda i: sum(term in normalized(rows[i]["text"]) for term in terms)
     anchors = [0, len(rows) // 2, len(rows) - 1]
-    ranked = sorted(range(len(rows)), key=lambda i: (-score(i), i)) if terms else []
-    preferred = [i for i in ranked if score(i) > 0]
+    if terms:
+        scores = [sum(term in normalized(row["text"]) for term in terms) for row in rows]
+        ranked = sorted(range(len(rows)), key=lambda i: (-scores[i], i))
+        preferred = [i for i in ranked if scores[i] > 0]
+    else:
+        ranked, preferred = [], []
     order = list(dict.fromkeys([*preferred[:1], *anchors, *preferred[1:], *ranked, *range(len(rows))]))
     selected, used = [], 0
     # 先给三个覆盖位置留空间，避免一条过长字幕独占预算。
@@ -453,7 +472,7 @@ class BiliClient:
             cover=str(info.get("pic") or item.cover)[:2000],
         )
         if int(info.get("videos", 1)) > 1:
-            return item, Evidence("unavailable", "")
+            return item, Evidence("multi_part", "")
         cid = int(info["cid"])
         summary_error = None
         try:
@@ -585,11 +604,11 @@ class BiliClient:
                 params = {"root": rpid, "pn": 1, "ps": 1}
             else:
                 url = "https://api.bilibili.com/x/v2/reply/main"
-                params = {"mode": 2, "next": 0, "ps": 20}
+                params = {"mode": 2, "next": 0, "ps": VISIBILITY_PAGE_SIZE}
             request = http.build_request(
                 "GET", url, params={"type": 1, "oid": aid, **params},
                 headers={"User-Agent": "Mozilla/5.0", "Referer": f"https://www.bilibili.com/video/{bvid}/"},
-                timeout=5,
+                timeout=_visibility_request_timeout.get(),
             )
             request.headers.pop("cookie", None)
             if author:
@@ -647,11 +666,22 @@ class BiliClient:
             return Visibility.LOCATED
         if min(times) > posted:
             return Visibility.OLDER
-        # 两份列表除目标评论外的次序也必须相同，排除翻页、刷新或其他排序差异。
+        # 两份列表除目标评论外的次序也必须一致，排除翻页、刷新或其他排序差异。
+        # 仅当作者页满页（20 条）时，访客页才可能因顺延补入第 20 条而恰好多出 1 条尾项。
         own_rows = latest(await read(author=True))
         if own_rows and any(matches(r) for r in own_rows):
             other_ids = [r.get("rpid") for r in own_rows if not matches(r)]
-            if all(other_ids) and other_ids == [r.get("rpid") for r in rows]:
+            guest_ids = [r.get("rpid") for r in rows]
+            if (
+                other_ids == guest_ids
+                and (not other_ids or all(other_ids))
+            ) or (
+                len(own_rows) == VISIBILITY_PAGE_SIZE
+                and len(other_ids) == VISIBILITY_PAGE_SIZE - 1
+                and len(guest_ids) == VISIBILITY_PAGE_SIZE
+                and all(other_ids)
+                and other_ids == guest_ids[:len(other_ids)]
+            ):
                 return Visibility.DIFFERENT
         return Visibility.LOCATED
 

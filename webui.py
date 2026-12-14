@@ -56,9 +56,11 @@ def record_row(row: Dict[str, Any], kind: str, timezone: str) -> Dict[str, Any]:
         if not check:
             result["visibility"] = "未跟踪"
         elif check["result"]:
-            stages = [Visibility[check["first_result"]].value]
+            first_enum = Visibility.__members__.get(check["first_result"])
+            final_enum = Visibility.__members__.get(check["result"])
+            stages = [first_enum.value if first_enum is not None else str(check["first_result"])]
             if not check["next_at"]:
-                stages.append(Visibility[check["result"]].value)
+                stages.append(final_enum.value if final_enum is not None else str(check["result"]))
             result["visibility"] = " → ".join(stages) + " · " + local_time(check["checked"], timezone)
         else:
             result["visibility"] = "尚未核对"
@@ -100,7 +102,8 @@ def record_row(row: Dict[str, Any], kind: str, timezone: str) -> Dict[str, Any]:
         result.update(title="自主浏览意愿", outcome="去浏览" if row["should_browse"] else "暂时不刷",
                       reason=row["reason"], summary=row["reason"],
                       next_time=local_time(row["next_check_at"], timezone))
-        result['comment'] = '希望查看：'+', '.join(json.loads(row.get('selected_bvids','[]')))
+        selected = json.loads(row.get('selected_bvids', '[]'))
+        result['comment'] = ('希望查看：' + ', '.join(selected)) if selected else '未选择具体视频'
         return result
     try:
         detail = json.loads(row["detail"])

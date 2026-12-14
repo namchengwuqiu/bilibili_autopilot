@@ -26,8 +26,8 @@ class StateStore:
         self.path = path
 
     @contextmanager
-    def connect(self, *, durable: bool = False):
-        conn = sqlite3.connect(self.path, timeout=10)
+    def connect(self, *, durable: bool = False, timeout: float = 10):
+        conn = sqlite3.connect(self.path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
             # 对外发送前的占位和回执需要抵抗断电，统计与浏览记录使用 WAL 的 NORMAL 模式。
@@ -223,6 +223,10 @@ class StateStore:
             db.execute("CREATE INDEX IF NOT EXISTS visits_lookup ON visits(uid,mode,outcome,retry_at)")
             db.execute("CREATE INDEX IF NOT EXISTS attempts_status ON attempts(uid,status)")
             db.execute("CREATE INDEX IF NOT EXISTS reply_attempts_status ON reply_attempts(uid,status)")
+            db.execute("CREATE INDEX IF NOT EXISTS reply_attempts_thread ON reply_attempts(uid,root_rpid)")
+            db.execute("CREATE INDEX IF NOT EXISTS evidence_cache_expires ON evidence_cache(expires_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS video_shares_account_time ON video_shares(uid,ts)")
+            db.execute("CREATE INDEX IF NOT EXISTS comment_checks_checked ON comment_checks(uid,checked)")
             # 请求发出前已落盘；进程中断后无法知道平台是否接收，绝不重试该视频。
             db.execute("UPDATE attempts SET status='unknown' WHERE status='pending'")
             db.execute("UPDATE reply_attempts SET status='unknown' WHERE status='pending'")
@@ -540,13 +544,25 @@ class StateStore:
         limit: int,
         outcome: str = "quota_wait",
     ) -> None:
-        self.visit(uid, item.bvid, "publish", now, outcome, detail, False)
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute(
+                "SELECT failures FROM visits WHERE uid=? AND bvid=? AND mode='publish'", (uid, item.bvid)
+            ).fetchone()
+            failures = previous["failures"] if previous else 0
             db.execute(
-                "UPDATE visits SET retry_at=?,expires_at=CASE WHEN expires_at>0 THEN expires_at ELSE ts+? END "
-                "WHERE uid=? AND bvid=? AND mode='publish'",
-                (retry_at, hours * 3600, uid, item.bvid),
+                "INSERT INTO visits(uid,bvid,mode,ts,outcome,detail,updated_at,failures,retry_at,expires_at) "
+                "VALUES (?,?,'publish',?,?,?,?,?,?,?) "
+                "ON CONFLICT(uid,bvid,mode) DO UPDATE SET outcome=excluded.outcome,detail=excluded.detail,"
+                "updated_at=excluded.updated_at,failures=excluded.failures,retry_at=excluded.retry_at,"
+                "expires_at=CASE WHEN visits.expires_at>0 THEN visits.expires_at ELSE visits.ts+? END",
+                (uid, item.bvid, now, outcome, detail, now, failures, retry_at, now + hours * 3600, hours * 3600),
             )
+            if previous is None:
+                db.execute(
+                    "INSERT INTO analyses(uid,kind,item_id,mode,ts) VALUES (?,'video',?,'publish',?)",
+                    (uid, item.bvid, now),
+                )
             self._trim_waits(db, uid, now, limit)
 
     @classmethod
@@ -555,7 +571,7 @@ class StateStore:
                    "AND outcome IN ('quota_wait','deferred') AND expires_at>0 AND expires_at<=?", (now, uid, now))
         rows = db.execute("SELECT * FROM visits WHERE uid=? AND mode='publish' "
                           "AND outcome IN ('quota_wait','deferred')", (uid,)).fetchall()
-        ranked = sorted(rows, key=lambda row: (cls._candidate_score(row, now), row["ts"], row["bvid"]), reverse=True)
+        ranked = sorted(rows, key=lambda row: (cls._candidate_score(row, now), -row["ts"], row["bvid"]), reverse=True)
         for row in ranked[limit:]:
             db.execute("UPDATE visits SET outcome='evicted',updated_at=? WHERE uid=? AND bvid=? AND mode='publish'",
                        (now, uid, row["bvid"]))
@@ -624,6 +640,7 @@ class StateStore:
                     "(SELECT max(id) FROM browse_decisions GROUP BY uid)",
                     (now - decision_retention_days * 86400,),
                 )
+            db.execute("PRAGMA optimize")
 
     def model_call(
         self, uid: str, stage: str, now: float, elapsed: float, outcome: str, usage: Optional[Dict[str, Any]] = None
@@ -643,8 +660,8 @@ class StateStore:
                 "reported_usage": [json.loads(r["usage"]) for r in rows if r["usage"] != "{}"],
             }
 
-    def daily_model_usage(self, uid: str, now: float, timezone: str) -> List[Dict[str, Any]]:
-        """汇总当前账号含今天在内的七个自然日，保留未上报用量的调用。"""
+    @staticmethod
+    def _daily_model_usage(db: sqlite3.Connection, uid: str, now: float, timezone: str) -> List[Dict[str, Any]]:
         zone = ZoneInfo(timezone)
         today = datetime.fromtimestamp(now, zone).date()
         days = [today - timedelta(days=offset) for offset in range(7)]
@@ -655,58 +672,68 @@ class StateStore:
             for day in days
         }
         start = datetime(days[-1].year, days[-1].month, days[-1].day, tzinfo=zone).timestamp()
-        with self.connect() as db:
-            for row in db.execute(
-                "SELECT ts, elapsed, usage FROM model_calls WHERE uid=? AND ts>=? AND ts<=?", (uid, start, now)
-            ):
-                daily = report[datetime.fromtimestamp(row["ts"], zone).date()]
-                daily["calls"] += 1
-                daily["elapsed_seconds"] += row["elapsed"]
-                usage = json.loads(row["usage"])
-                reported = False
-                for metric in metrics:
-                    tokens = usage.get(metric)
-                    if type(tokens) in (int, float) and 0 <= tokens < float("inf"):
-                        daily[metric] = (daily[metric] or 0) + int(tokens)
-                        reported = True
-                daily["reported_calls"] += int(reported)
+        for row in db.execute(
+            "SELECT ts, elapsed, "
+            "json_extract(usage, '$.prompt_tokens') AS pt, "
+            "json_extract(usage, '$.completion_tokens') AS ct, "
+            "json_extract(usage, '$.total_tokens') AS tt "
+            "FROM model_calls WHERE uid=? AND ts>=? AND ts<=?",
+            (uid, start, now),
+        ):
+            daily = report[datetime.fromtimestamp(row["ts"], zone).date()]
+            daily["calls"] += 1
+            daily["elapsed_seconds"] += row["elapsed"]
+            reported = False
+            for metric, tokens in zip(metrics, (row["pt"], row["ct"], row["tt"])):
+                if type(tokens) in (int, float) and 0 <= tokens < float("inf"):
+                    daily[metric] = (daily[metric] or 0) + int(tokens)
+                    reported = True
+            daily["reported_calls"] += int(reported)
         for daily in report.values():
             daily["elapsed_seconds"] = round(daily["elapsed_seconds"], 3)
         return list(report.values())
 
+    def daily_model_usage(self, uid: str, now: float, timezone: str) -> List[Dict[str, Any]]:
+        """汇总当前账号含今天在内的七个自然日，保留未上报用量的调用。"""
+        with self.connect() as db:
+            return self._daily_model_usage(db, uid, now, timezone)
+
+    def _stats(self, db: sqlite3.Connection, uid: str, day_start: float) -> Dict[str, Any]:
+        views = db.execute(
+            "SELECT count(*) FROM analyses WHERE uid=? AND kind='video' AND ts>=?", (uid, day_start)
+        ).fetchone()[0]
+        attempts = db.execute("SELECT count(*) FROM attempts WHERE uid=? AND ts>=?", (uid, day_start)).fetchone()[0]
+        unresolved = [
+            r[0]
+            for r in db.execute("SELECT bvid FROM attempts WHERE uid=? AND status IN ('pending','unknown')", (uid,))
+        ]
+        last = db.execute("SELECT coalesce(max(ts),0) FROM attempts WHERE uid=?", (uid,)).fetchone()[0]
+        unresolved += [
+            r[0]
+            for r in db.execute(
+                "SELECT bvid FROM reply_attempts WHERE uid=? AND status IN ('pending','unknown')", (uid,)
+            )
+        ]
+        reply_attempts = db.execute(
+            "SELECT count(*) FROM reply_attempts WHERE uid=? AND ts>=?", (uid, day_start)
+        ).fetchone()[0]
+        reply_analyses = db.execute(
+            "SELECT count(*) FROM analyses WHERE uid=? AND kind='reply' AND ts>=?", (uid, day_start)
+        ).fetchone()[0]
+        reply_last = db.execute("SELECT coalesce(max(ts),0) FROM reply_attempts WHERE uid=?", (uid,)).fetchone()[0]
+        return {
+            "views": views,
+            "attempts": attempts,
+            "unresolved": sorted(set(unresolved)),
+            "visibility_hold": self._visibility_hold(db, uid),
+            "last_attempt": max(last, reply_last),
+            "reply_attempts": reply_attempts,
+            "reply_analyses": reply_analyses,
+        }
+
     def stats(self, uid: str, day_start: float) -> Dict[str, Any]:
         with self.connect() as db:
-            views = db.execute(
-                "SELECT count(*) FROM analyses WHERE uid=? AND kind='video' AND ts>=?", (uid, day_start)
-            ).fetchone()[0]
-            attempts = db.execute("SELECT count(*) FROM attempts WHERE uid=? AND ts>=?", (uid, day_start)).fetchone()[0]
-            unresolved = [
-                r[0]
-                for r in db.execute("SELECT bvid FROM attempts WHERE uid=? AND status IN ('pending','unknown')", (uid,))
-            ]
-            last = db.execute("SELECT coalesce(max(ts),0) FROM attempts WHERE uid=?", (uid,)).fetchone()[0]
-            unresolved += [
-                r[0]
-                for r in db.execute(
-                    "SELECT bvid FROM reply_attempts WHERE uid=? AND status IN ('pending','unknown')", (uid,)
-                )
-            ]
-            reply_attempts = db.execute(
-                "SELECT count(*) FROM reply_attempts WHERE uid=? AND ts>=?", (uid, day_start)
-            ).fetchone()[0]
-            reply_analyses = db.execute(
-                "SELECT count(*) FROM analyses WHERE uid=? AND kind='reply' AND ts>=?", (uid, day_start)
-            ).fetchone()[0]
-            reply_last = db.execute("SELECT coalesce(max(ts),0) FROM reply_attempts WHERE uid=?", (uid,)).fetchone()[0]
-            return {
-                "views": views,
-                "attempts": attempts,
-                "unresolved": sorted(set(unresolved)),
-                "visibility_hold": self._visibility_hold(db, uid),
-                "last_attempt": max(last, reply_last),
-                "reply_attempts": reply_attempts,
-                "reply_analyses": reply_analyses,
-            }
+            return self._stats(db, uid, day_start)
 
     def own_comments(self, uid: str) -> Dict[str, Dict[str, Any]]:
         with self.connect() as db:
@@ -902,50 +929,51 @@ class StateStore:
             ).fetchone()
             return dict(row) if row else None
 
-    def overview_snapshot(self, uid: str, now: float, timezone: str, day_start: float) -> Dict[str, Any]:
+    @staticmethod
+    def _candidate_count(
+        db: sqlite3.Connection, uid: str, eligible: Optional[Callable[[VideoItem], bool]], now: float, limit: int
+    ) -> int:
+        """只读统计当前可用候选数，供管理页高频轮询复用连接且不产生写锁。"""
+        count = 0
+        for row in db.execute(
+            "SELECT v.detail, v.expires_at FROM visits v WHERE v.uid=? AND v.mode='publish' "
+            "AND v.outcome IN ('deferred','quota_wait') AND NOT EXISTS "
+            "(SELECT 1 FROM attempts a WHERE a.uid=v.uid AND a.bvid=v.bvid)",
+            (uid,),
+        ):
+            if row["expires_at"] and row["expires_at"] <= now:
+                continue
+            try:
+                fields = json.loads(row["detail"])
+                item = VideoItem(**fields["video"])
+            except (ValueError, TypeError, KeyError):
+                continue
+            if eligible is not None and not eligible(item):
+                continue
+            count += 1
+            if count >= limit:
+                break
+        return count
+
+    def overview_snapshot(
+        self,
+        uid: str,
+        now: float,
+        timezone: str,
+        day_start: float,
+        *,
+        eligible: Optional[Callable[[VideoItem], bool]] = None,
+        backlog_limit: int = 24,
+    ) -> Dict[str, Any]:
         """单次连接读取管理页概览所需的全部只读统计，减少频繁轮询时的连接开销。"""
-        zone = ZoneInfo(timezone)
-        today = datetime.fromtimestamp(now, zone).date()
-        days = [today - timedelta(days=offset) for offset in range(7)]
-        metrics = ("prompt_tokens", "completion_tokens", "total_tokens")
-        report = {
-            day: {"day": day.isoformat(), "calls": 0, "reported_calls": 0, "elapsed_seconds": 0.0,
-                  **dict.fromkeys(metrics)}
-            for day in days
-        }
-        start = datetime(days[-1].year, days[-1].month, days[-1].day, tzinfo=zone).timestamp()
         with self.connect() as db:
-            views = db.execute(
-                "SELECT count(*) FROM analyses WHERE uid=? AND kind='video' AND ts>=?", (uid, day_start)
-            ).fetchone()[0]
-            attempts = db.execute("SELECT count(*) FROM attempts WHERE uid=? AND ts>=?", (uid, day_start)).fetchone()[0]
-            unresolved = [
-                r[0]
-                for r in db.execute("SELECT bvid FROM attempts WHERE uid=? AND status IN ('pending','unknown')", (uid,))
-            ]
-            last = db.execute("SELECT coalesce(max(ts),0) FROM attempts WHERE uid=?", (uid,)).fetchone()[0]
-            unresolved += [
-                r[0]
-                for r in db.execute(
-                    "SELECT bvid FROM reply_attempts WHERE uid=? AND status IN ('pending','unknown')", (uid,)
-                )
-            ]
-            reply_attempts = db.execute(
-                "SELECT count(*) FROM reply_attempts WHERE uid=? AND ts>=?", (uid, day_start)
-            ).fetchone()[0]
-            reply_analyses = db.execute(
-                "SELECT count(*) FROM analyses WHERE uid=? AND kind='reply' AND ts>=?", (uid, day_start)
-            ).fetchone()[0]
-            reply_last_attempt = db.execute(
-                "SELECT coalesce(max(ts),0) FROM reply_attempts WHERE uid=?", (uid,)
-            ).fetchone()[0]
+            stats = self._stats(db, uid, day_start)
             choice_row = db.execute(
                 "SELECT ts,should_browse,reason,next_check_at,selected_bvids FROM browse_decisions "
                 "WHERE uid=? ORDER BY id DESC LIMIT 1",
                 (uid,),
             ).fetchone()
             reply_poll_row = db.execute("SELECT last_checked FROM reply_poll WHERE uid=?", (uid,)).fetchone()
-            visibility_hold = self._visibility_hold(db, uid)
             last_check = db.execute(
                 "SELECT bvid,checked,result FROM comment_checks WHERE uid=? AND checked>0 ORDER BY checked DESC LIMIT 1",
                 (uid,),
@@ -954,38 +982,17 @@ class StateStore:
             recoveries = [
                 dict(row) for row in db.execute("SELECT * FROM read_recovery WHERE uid=? ORDER BY retry_at", (uid,))
             ]
-            for row in db.execute(
-                "SELECT ts, elapsed, usage FROM model_calls WHERE uid=? AND ts>=? AND ts<=?", (uid, start, now)
-            ):
-                daily = report[datetime.fromtimestamp(row["ts"], zone).date()]
-                daily["calls"] += 1
-                daily["elapsed_seconds"] += row["elapsed"]
-                usage = json.loads(row["usage"])
-                reported = False
-                for metric in metrics:
-                    tokens = usage.get(metric)
-                    if type(tokens) in (int, float) and 0 <= tokens < float("inf"):
-                        daily[metric] = (daily[metric] or 0) + int(tokens)
-                        reported = True
-                daily["reported_calls"] += int(reported)
-        for daily in report.values():
-            daily["elapsed_seconds"] = round(daily["elapsed_seconds"], 3)
+            daily_usage = self._daily_model_usage(db, uid, now, timezone)
+            candidate_count = self._candidate_count(db, uid, eligible, now, backlog_limit)
         return {
-            "stats": {
-                "views": views,
-                "attempts": attempts,
-                "unresolved": sorted(set(unresolved)),
-                "visibility_hold": visibility_hold,
-                "last_attempt": max(last, reply_last_attempt),
-                "reply_attempts": reply_attempts,
-                "reply_analyses": reply_analyses,
-            },
+            "stats": stats,
             "choice": dict(choice_row) if choice_row else None,
             "reply_last": reply_poll_row[0] if reply_poll_row else 0,
             "last_check": dict(last_check) if last_check else None,
             "last_share": dict(share_row) if share_row else None,
             "recoveries": recoveries,
-            "daily_usage": list(report.values()),
+            "daily_usage": daily_usage,
+            "candidate_count": candidate_count,
         }
 
     def page_records(self, uid: str, kind: str, search: str, page: int) -> Dict[str, Any]:
@@ -1021,51 +1028,82 @@ class StateStore:
                 f"SELECT * FROM {table} WHERE {where} ORDER BY {ordering} DESC LIMIT 20 OFFSET ?",
                 [*args, (page - 1) * 20],
             ).fetchall()
+            checks_by_bvid: Dict[str, Dict[str, Any]] = {}
+            visits_by_bvid: Dict[str, Any] = {}
+            attempt_ts_by_bvid: Dict[str, float] = {}
+            inbox_by_rpid: Dict[int, str] = {}
+            decisions_by_rpid: Dict[int, Dict[str, Any]] = {}
+            reply_attempts_by_rpid: Dict[int, Any] = {}
+            if rows and kind == "attempts":
+                bvids = list(dict.fromkeys(r["bvid"] for r in rows))
+                ph = ",".join("?" for _ in bvids)
+                for c in db.execute(
+                    f"SELECT bvid,first_result,result,next_at,checked FROM comment_checks WHERE uid=? AND bvid IN ({ph})",
+                    (uid, *bvids),
+                ):
+                    checks_by_bvid[c["bvid"]] = {
+                        "first_result": c["first_result"], "result": c["result"],
+                        "next_at": c["next_at"], "checked": c["checked"],
+                    }
+                for v in db.execute(
+                    f"SELECT * FROM visits WHERE uid=? AND bvid IN ({ph}) "
+                    "ORDER BY CASE mode WHEN 'publish' THEN 0 ELSE 1 END, updated_at DESC",
+                    (uid, *bvids),
+                ):
+                    visits_by_bvid.setdefault(v["bvid"], v)
+            elif rows and kind == "visits":
+                bvids = list(dict.fromkeys(r["bvid"] for r in rows if r["mode"] == "publish"))
+                if bvids:
+                    ph = ",".join("?" for _ in bvids)
+                    for a in db.execute(
+                        f"SELECT bvid,ts FROM attempts WHERE uid=? AND bvid IN ({ph})", (uid, *bvids)
+                    ):
+                        attempt_ts_by_bvid[a["bvid"]] = a["ts"]
+            elif rows and kind in {"replies", "reply_attempts"}:
+                rpids = list(dict.fromkeys(r["source_rpid"] for r in rows))
+                ph = ",".join("?" for _ in rpids)
+                if kind == "reply_attempts":
+                    for i in db.execute(
+                        f"SELECT source_rpid,payload FROM reply_inbox WHERE uid=? AND source_rpid IN ({ph})",
+                        (uid, *rpids),
+                    ):
+                        inbox_by_rpid[i["source_rpid"]] = i["payload"]
+                else:
+                    for a in db.execute(
+                        f"SELECT source_rpid,status,rpid,ts FROM reply_attempts WHERE uid=? AND source_rpid IN ({ph})",
+                        (uid, *rpids),
+                    ):
+                        reply_attempts_by_rpid[a["source_rpid"]] = a
+                for d in db.execute(
+                    f"SELECT source_rpid,mode,outcome,text,reason,ts,updated_at,failures,retry_at "
+                    f"FROM reply_decisions WHERE uid=? AND source_rpid IN ({ph}) "
+                    "ORDER BY CASE mode WHEN 'publish' THEN 0 ELSE 1 END",
+                    (uid, *rpids),
+                ):
+                    decisions_by_rpid.setdefault(
+                        d["source_rpid"],
+                        {k: d[k] for k in ("mode", "outcome", "text", "reason", "ts", "updated_at", "failures", "retry_at")},
+                    )
             result = []
             for row in rows:
                 item = dict(row)
-                if kind in {"visits", "attempts"}:
-                    if kind == "attempts":
-                        check = db.execute(
-                            "SELECT first_result,result,next_at,checked FROM comment_checks WHERE uid=? AND bvid=?",
-                            (uid, item["bvid"]),
-                        ).fetchone()
-                        item["check"] = dict(check) if check else {}
-                        visit = db.execute(
-                            "SELECT * FROM visits WHERE uid=? AND bvid=? "
-                            "ORDER BY CASE mode WHEN 'publish' THEN 0 ELSE 1 END,updated_at DESC LIMIT 1",
-                            (uid, item["bvid"]),
-                        ).fetchone()
-                        item["detail"] = visit["detail"] if visit else ""
-                        if visit:
-                            item.update(first_ts=visit["ts"], updated_at=visit["updated_at"])
-                        item["send_ts"] = item["ts"]
-                    else:
-                        item["first_ts"] = item["ts"]
-                        if item["mode"] == "publish":
-                            attempt = db.execute(
-                                "SELECT ts FROM attempts WHERE uid=? AND bvid=?", (uid, item["bvid"])
-                            ).fetchone()
-                            if attempt:
-                                item["send_ts"] = attempt["ts"]
-                if kind in {"replies", "reply_attempts"}:
+                if kind == "attempts":
+                    item["check"] = checks_by_bvid.get(item["bvid"], {})
+                    visit = visits_by_bvid.get(item["bvid"])
+                    item["detail"] = visit["detail"] if visit else ""
+                    if visit:
+                        item.update(first_ts=visit["ts"], updated_at=visit["updated_at"])
+                    item["send_ts"] = item["ts"]
+                elif kind == "visits":
+                    item["first_ts"] = item["ts"]
+                    if item["mode"] == "publish" and item["bvid"] in attempt_ts_by_bvid:
+                        item["send_ts"] = attempt_ts_by_bvid[item["bvid"]]
+                elif kind in {"replies", "reply_attempts"}:
                     if kind == "reply_attempts":
-                        inbox = db.execute(
-                            "SELECT payload FROM reply_inbox WHERE uid=? AND source_rpid=?", (uid, item["source_rpid"])
-                        ).fetchone()
-                        item["payload"] = inbox[0] if inbox else "{}"
-                    decision = db.execute(
-                        "SELECT mode,outcome,text,reason,ts,updated_at,failures,retry_at "
-                        "FROM reply_decisions WHERE uid=? AND source_rpid=? "
-                        "ORDER BY CASE mode WHEN 'publish' THEN 0 ELSE 1 END LIMIT 1",
-                        (uid, item["source_rpid"]),
-                    ).fetchone()
-                    item["decision"] = dict(decision) if decision else {}
+                        item["payload"] = inbox_by_rpid.get(item["source_rpid"], "{}")
+                    item["decision"] = decisions_by_rpid.get(item["source_rpid"], {})
                     if kind == "replies":
-                        attempt = db.execute(
-                            "SELECT status,rpid,ts FROM reply_attempts WHERE uid=? AND source_rpid=?",
-                            (uid, item["source_rpid"]),
-                        ).fetchone()
+                        attempt = reply_attempts_by_rpid.get(item["source_rpid"])
                         if attempt:
                             item.update(status=attempt["status"], rpid=attempt["rpid"], send_ts=attempt["ts"])
                     else:
@@ -1215,6 +1253,14 @@ class StateStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def next_check_time(self, uid: str, now: float) -> float:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT min(next_at) FROM comment_checks WHERE uid=? AND next_at>0 AND posted>?",
+                (uid, now - 86400),
+            ).fetchone()
+            return float(row[0]) if row and row[0] else 0.0
+
     @staticmethod
     def _visibility_hold(db: sqlite3.Connection, uid: str) -> bool:
         return db.execute("SELECT 1 FROM meta WHERE key=?", ("visibility_hold:" + uid,)).fetchone() is not None
@@ -1264,7 +1310,7 @@ class StateStore:
             return result.rowcount + replies.rowcount > 0
 
     def latest_submitted_comment(self, uid: str) -> Optional[Dict[str, Any]]:
-        with self.connect() as db:
+        with self.connect(timeout=5) as db:
             row = db.execute(
                 "SELECT bvid,rpid,ts FROM attempts WHERE uid=? AND status='sent' AND rpid!='' "
                 "ORDER BY ts DESC,bvid LIMIT 1", (uid,),

@@ -75,13 +75,139 @@ def latest_message_key(items: Any) -> str:
     return latest_user_message(items)[0]
 
 
+_BILI_DOMAIN_RE = re.compile(r"b\s*站|哔哩哔哩|bilibili", re.I)
+_BV_TOKEN_RE = re.compile(r"(?<![a-zA-Z0-9])[Bb][Vv][0-9A-Za-z]*")
+
+
+def _normalize_bvid(value: str) -> Optional[str]:
+    # 只有前缀可归一化，编号主体区分大小写。
+    if len(value) == 12 and _BV_TOKEN_RE.fullmatch(value):
+        return "BV" + value[2:]
+    return None
+
+
+# 剥离礼貌请求/提问引导前缀，以便准确判断实际执行 B 站动作的主语是谁。
+# 例：“我想看看麦麦今天在B站刷了什么” -> body="麦麦今天在B站刷了什么"
+# 例：“你能不能告诉我今天在B站看了什么？” -> body="今天在B站看了什么？"
+# 而“我在B站看了麦麦同款鼠标的评测”不匹配此前缀，动作主语仍是“我”。
+_INTRO_RE = re.compile(r"^(?:请问|请|麻烦|顺便|话说|对了|哎|诶|喂|问一下|问下|想问一下|想问下)*")
+_REQUEST_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?:你|麦麦)?(?:能(?:不能)?|可(?:以|不可以)|方便|愿不愿意|帮我|给我)?"
+    r"(?:告诉我|跟我说|说说|讲讲|聊聊|汇报(?:一下|下)?|展示(?:一下|下)?|列(?:一下|出来|举)?|"
+    r"查(?:一下|下|查|看)?|翻(?:一下|下)?|看(?:一下|下|看)|发(?:一下|下|出来))"
+    r"|(?:我|咱|咱们)(?:想(?:知道|问(?:一下|下|问)?|看(?:一下|下|看)?|了解(?:一下|下)?)|好奇|问(?:一下|下))"
+    r")：?"
+)
+
+# 平台操作/功能/隐私/机制咨询：关心 B 站产品怎么用或如何运作，而非机器人自身记录。
+_PLATFORM_HELP_RE = re.compile(
+    r"关闭|删除|删掉|清空|清除|取消|卸载|设置|登录|登陆|注册|下载|安装|开启|打开|隐藏|同步|导出|恢复|找回|绑定|解绑|注销|"
+    r"投诉|举报|申诉|拉黑|屏蔽|通知|提醒|推送|权限|教程|办法|方法|功能|入口|按钮|步骤|规则|机制|算法|收费|大会员|风控|限流|吞评|审核|隐私|"
+    r"会被.{0,10}(?:看到|看见|发现|推送|记录|保存|删除|清掉|同步|展示|显示|公开)|"
+    r"(?:别人|他人|访客|好友|粉丝|路人|外人).{0,6}(?:能|会|可以)?(?:看到|看见|查到|翻到)|"
+    r"(?:保存|保留|存|留)多久|(?:公开|私密|可见)吗|有什么用|怎么用|是干嘛的|"
+    r"(?:能(?:不能)?|可以(?:不可以)?|会(?:不会)?).{0,6}(?:关|删|清|藏|隐|改|设|同步|导出|保存|保留|恢复|公开|看到|看见)|"
+    r"(?:怎么|如何|咋|在哪|哪里|哪儿)\s*(?:查看|看|查|找)(?!了|过|什么|啥|哪些)|"
+    r"(?:怎么|如何|咋|在哪|哪里|哪儿).{0,6}(?:关|删|清|改|设|登|下|开|隐|弄|搞|办|操作)"
+)
+
+# 泛观点/社区氛围/产品评价讨论，并非查询机器人具体浏览或评论记录。
+_OPINION_DISCUSSION_RE = re.compile(
+    r"氛围|风气|环境|生态|口碑|画质|清晰度|推荐算法|"
+    r"(?:觉得|认为|感觉|以为|怎么看|如何评价|如何看待).{0,20}"
+    r"(?:怎么样|好不好|好吗|行不行|值不值得|好看吗|好玩吗|吵|乱|烂|棒|赞|不错|靠谱|上瘾)"
+)
+
+# 只接受能解释的动作前缀。陌生姓名、转述者、人数等不能被当成省略的“你”。
+# 每次只消耗一个成分，不靠枚举第三方姓名，也不跨分句借用提问语气。
+_CONTEXT_RE = re.compile(
+    r"(?P<bot>你|麦麦)(?:自己|本人)?(?:的)?"
+    r"|(?P<ask>有没有|有没|是否|是不是)"
+    r"|(?:今天|今日|昨天|昨日|昨晚|今晚|最近|近期|刚才|刚刚|这几天|这两天|上次|之前|以前|最新)"
+    r"|(?:在|从|去|到)?(?:这个|那个)?B站[上里下]?的?(?:评论区)?"
+    r"|(?:这个|那个|这条|那条|这部|那部)?视频(?:下|里)?"
+    r"|(?:刚|还没|还|又|都|也|有(?=在)|曾经|到底|一共|通常|平时|这次|当时|已经)"
+)
+_RECORD_RE = re.compile(
+    r"(?:浏览|观看|刷视频|活动|评论|回复|互动|历史)(?:记录|历史)"
+    r"(?:呢|呀|啊|吗|吧|有啥|有什么|有哪些|是什么|是啥)?[？?]?"
+)
+_ACTION_RE = re.compile(
+    r"(?:刷|观看|看|逛|浏览|评论(?!区)|评|留言|回复|跟进)(?:B站)?(?=了|过|到|完|些|什么|啥|哪|几|多少|谁|没)"
+    r"|(?:发|写|留)(?=(?:了|过).{0,6}(?:评论|回复|留言))"
+)
+# 省略主语时只接受直接询问动作内容的句式。孤立的“几”也可表示不定数量。
+_OBJECT_QUESTION_RE = re.compile(r"[了过到完]{0,2}(?:些|其他|其它)?(?:什么|啥|哪[个些部条位一]|多少|谁)")
+_QUESTION_END_RE = re.compile(r"[吗么？?]$|(?:了没|过没|没有)$")
+
+
+def _activity_clause(clause: str, *, scoped: bool, allow_implicit: bool) -> bool:
+    if "B站" not in clause:
+        return False
+    clause = _INTRO_RE.sub("", clause, count=1)
+    request = _REQUEST_PREFIX_RE.match(clause)
+    pos = request.end() if request else 0
+    addressed = asked = False
+    while prefix := _CONTEXT_RE.match(clause, pos):
+        addressed |= prefix.lastgroup == "bot"
+        asked |= prefix.lastgroup == "ask"
+        pos = prefix.end()
+    if not allow_implicit and not addressed and not request:
+        return False
+    body = clause[pos:]
+    if _RECORD_RE.fullmatch(body):
+        return True
+    if asked and (addressed or request):
+        # “你有没有在B站看视频”可以省略“了/过”，但“有没有人看过”不通过。
+        return bool(re.match(r"刷|观看|看(?!法|点|起来)|逛|浏览|评论(?!区)|回复|留言|发评论", body))
+    action = _ACTION_RE.match(body)
+    if not action:
+        return False
+    if request or _OBJECT_QUESTION_RE.match(body, action.end()):
+        return True
+    if not _QUESTION_END_RE.search(body):
+        return False
+    return addressed or scoped or bool(re.match(r"[了过到完]{0,2}几[条个部次集]", body[action.end():]))
+
+
+def activity_query(text: str) -> Optional[str]:
+    """自动补查的范围。None 表示交给 Planner，空串查近期活动，其余为唯一的 BV 号。"""
+    text = text.strip().removesuffix("</message>")
+    if not _BILI_DOMAIN_RE.search(text) and not _BV_TOKEN_RE.search(text):
+        return None
+    # “B站历史记录，怎么删除？”等咨询不能对前半句单独触发查询。
+    if _PLATFORM_HELP_RE.search(text) or _OPINION_DISCUSSION_RE.search(text):
+        return None
+    # 先提取编号，避免中文相邻的字或 URL 参数成为编号的一部分。
+    refs = {_normalize_bvid(m[0]) for m in _BV_TOKEN_RE.finditer(text)}
+    if None in refs or len(refs) > 1:
+        return None
+    query = next(iter(refs), "")
+    if query:
+        # 链接的查询参数不构成问句。
+        text = re.sub(r"(?:https?://)?(?:www\.|m\.)?bilibili\.com/video/([a-z0-9]{12})/?(?:[?#][!-~]*)?",
+                      r"\1", text, flags=re.I | re.ASCII)
+        # 单独置于句首的编号是话题，例如“BV…，你看过吗？”。
+        text = re.sub(r"^([Bb][Vv][0-9A-Za-z]{10})\s*[,，]\s*", r"\1", text)
+    for sentence in re.findall(r"[^。；;！!？?\n]+[？?]?", text):
+        allow_implicit = True
+        for part in re.split("[，,]", sentence):
+            # 只关联当前分句中的视频。逗号前存在未知主语时，后半句必须重新指明对象。
+            same_topic = not query or _BV_TOKEN_RE.search(part) is not None
+            clause = _BV_TOKEN_RE.sub("B站", part) if query else part
+            clause = re.sub(r"\s+", "", _BILI_DOMAIN_RE.sub("B站", clause))
+            if same_topic and _activity_clause(clause, scoped=bool(query), allow_implicit=allow_implicit):
+                return query
+            if (clause not in ("你", "麦麦") and not _INTRO_RE.fullmatch(clause)
+                    and not _REQUEST_PREFIX_RE.fullmatch(clause)):
+                allow_implicit = False
+    return None
+
+
 def is_activity_question(text: str) -> bool:
-    """仅为明确的 B 站活动话题补本地事实，不给无关闲聊附加浏览历史。"""
-    if not re.search(r"b\s*站|哔哩哔哩|bilibili|BV[0-9A-Za-z]{10}", text, re.I):
-        return False
-    if re.match(r"\s*(我|我们|他|她|他们|她们)", text) and "你" not in text:
-        return False
-    return bool(re.search(r"刷|看了|看过|看什么|评论|回复|浏览|记录|历史|推荐", text))
+    """是否应在 Planner 没有查过工具时自动补查本地活动。"""
+    return activity_query(text) is not None
 
 
 def reply_message_key(message_id: str) -> str:
@@ -199,7 +325,19 @@ class HistoryHandoff:
             turn.uid, turn.prompt = uid, activity_reply_prompt(result)
             turn.updated_at = self.clock()
 
-    def prompt(self, session: str, message_id: str, uid: str) -> str:
+    @staticmethod
+    def _clean_text(text: str) -> str:
+        return " ".join(re.sub(r"</message>\s*$", "", text.strip()).split())
+
+    @classmethod
+    def matches(cls, turn: HistoryTurn, message_id: str, match_text: str = "") -> bool:
+        if message_id:
+            return turn.anchor == reply_message_key(message_id)
+        target = cls._clean_text(match_text)
+        question = cls._clean_text(turn.question)
+        return bool(target and question and target == question)
+
+    def prompt(self, session: str, message_id: str, uid: str, *, match_text: str = "") -> str:
         self._prune()
         turn = self.turns.get(session)
         if turn is None or not turn.prompt:
@@ -207,7 +345,7 @@ class HistoryHandoff:
         if turn.uid != uid:
             turn.prompt = ""
             return ""
-        return turn.prompt if turn.anchor == reply_message_key(message_id) else ""
+        return turn.prompt if self.matches(turn, message_id, match_text) else ""
 
 
 def query_activity(
@@ -224,6 +362,9 @@ def query_activity(
         raise ValueError("limit 必须是 1～20 的整数")
     if not uid:
         raise ValueError("尚未登录 B 站账号，无法确定要查询的记录")
+    query = query.strip()
+    # 完整编号精确匹配，在 LIMIT 前排除其他视频及仅在标题、评论中提到编号的记录。
+    bvid = _normalize_bvid(query)
     zone = ZoneInfo(timezone)
     since = max(0, now - days * 86400) if days else 0
     # 各分支均按当前账号隔离。仅投影需要的字段，不暴露账号、其他用户或群信息。
@@ -235,26 +376,31 @@ def query_activity(
                    a.status AS comment_status
             FROM visits v LEFT JOIN attempts a
               ON a.uid=v.uid AND a.bvid=v.bvid AND v.mode='publish'
-            WHERE v.uid=:uid
+            WHERE (:kind='all' OR :kind='browse')
+              AND v.uid=:uid AND v.updated_at>=:since AND v.updated_at<=:now
             UNION ALL
             SELECT 'comments', a.bvid, a.ts, 'publish', a.status,
                    coalesce((SELECT v.detail FROM visits v WHERE v.uid=a.uid AND v.bvid=a.bvid
                      ORDER BY CASE v.mode WHEN 'publish' THEN 0 ELSE 1 END, v.updated_at DESC LIMIT 1), '{}'),
                    a.text, a.rpid, a.status
-            FROM attempts a WHERE a.uid=:uid
+            FROM attempts a
+            WHERE (:kind='all' OR :kind='comments')
+              AND a.uid=:uid AND a.ts>=:since AND a.ts<=:now
             UNION ALL
             SELECT 'replies', a.bvid, a.ts, 'publish', a.status,
                    coalesce((SELECT v.detail FROM visits v WHERE v.uid=a.uid AND v.bvid=a.bvid
                      ORDER BY CASE v.mode WHEN 'publish' THEN 0 ELSE 1 END, v.updated_at DESC LIMIT 1), '{}'),
                    a.text, a.rpid, a.status
-            FROM reply_attempts a WHERE a.uid=:uid
+            FROM reply_attempts a
+            WHERE (:kind='all' OR :kind='replies')
+              AND a.uid=:uid AND a.ts>=:since AND a.ts<=:now
         ), decoded AS (
             SELECT *, CASE WHEN json_valid(detail) THEN detail ELSE '{}' END AS metadata FROM activity
         )
         SELECT decoded.*, c.result AS visibility, c.checked AS checked_at FROM decoded
         LEFT JOIN comment_checks c ON c.uid=:uid AND decoded.bvid=c.bvid AND c.checked<=:now
           AND decoded.kind!='replies' AND decoded.mode='publish' AND (decoded.kind='browse' OR c.rpid=decoded.rpid)
-        WHERE ts>=:since AND ts<=:now AND (:kind='all' OR kind=:kind)
+        WHERE (:bvid IS NULL OR decoded.bvid=:bvid)
           AND (:query='' OR instr(lower(decoded.bvid || ' ' || text || ' ' ||
               coalesce(json_extract(metadata, '$.title'), '') || ' ' ||
               coalesce(json_extract(metadata, '$.reason'), '') || ' ' ||
@@ -264,7 +410,8 @@ def query_activity(
     """
     with store.connect() as db:
         rows = db.execute(sql, {
-            "uid": uid, "since": since, "now": now, "query": query.strip(), "kind": kind, "limit": limit + 1,
+            "uid": uid, "since": since, "now": now, "kind": kind, "limit": limit + 1,
+            "bvid": bvid, "query": "" if bvid else query,
         }).fetchall()
     records = []
     for row in rows[:limit]:
@@ -300,12 +447,13 @@ def query_activity(
                 record["rpid"] = row["rpid"]
                 record["public_visibility"] = "unchecked"
         if status == "sent" and row["visibility"]:
-            label = Visibility[row["visibility"]].value
+            vis_enum = Visibility.__members__.get(row["visibility"])
+            label = vis_enum.value if vis_enum is not None else str(row["visibility"])
             checked = datetime.fromtimestamp(row["checked_at"], zone).strftime("%Y-%m-%d %H:%M")
             record.update(public_visibility=row["visibility"].lower(), status_label=f"B 站已接收，{checked} {label}")
         records.append(record)
     return {
-        "query": query.strip(), "kind": kind, "days": days,
+        "query": query, "kind": kind, "days": days,
         "timezone": timezone, "as_of": datetime.fromtimestamp(now, zone).isoformat(),
         "records": records, "has_more": len(rows) > limit,
         "note": (

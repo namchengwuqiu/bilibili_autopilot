@@ -109,6 +109,20 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.reserve(uid, ITEM.bvid, "新评论", self.now, 0, 12, 0, .88), "reserved")
         self.client.publish.assert_not_awaited()
 
+    async def test_manual_start_from_paused_preserves_visibility_hold_until_second_start(self):
+        await self.engine.start()
+        uid = self.client.uid
+        self.store.set_meta("visibility_hold:" + uid, str(self.now))
+        await self.engine.pause("临时故障", kind="error")
+        # 处于暂停状态时，首次手动 start 只恢复浏览与跟进调度，保留一级评论展示保护。
+        first = await self.engine.start()
+        self.assertFalse(self.engine.paused)
+        self.assertTrue(self.store.stats(uid, 0)["visibility_hold"])
+        self.assertIn("再次执行 start", first)
+        # 运行状态下再次手动 start 才显式解除展示保护。
+        await self.engine.start()
+        self.assertFalse(self.store.stats(uid, 0)["visibility_hold"])
+
     async def test_visibility_threshold_zero_records_both_checks_without_stopping_posts(self):
         await self.engine.start()
         self.cfg.comment.visibility_pause_after = 0
@@ -503,7 +517,38 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generate.await_count, 2)
         self.client.recommended.assert_awaited_once()
         self.client.publish.assert_awaited_once()
+        # 开启评论展示跟踪时，10 分钟后优先唤醒做只读核对；关闭跟踪后遵循自主浏览 45 分钟间隔。
+        self.assertEqual(await self.engine.next_check_delay(), 600)
+        self.cfg.comment.track_visibility = False
         self.assertEqual(await self.engine.next_check_delay(), 2700)
+
+    async def test_visibility_check_wakes_and_runs_during_inactive_hours(self):
+        self.cfg.browse.active_start_hour = 9
+        self.cfg.browse.active_end_hour = 23
+        self.now = datetime(2026, 10, 19, 22, 55, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        await self.engine.start()
+        self.assertIn("已提交评论", await self.engine.round())
+        # 进入 23:00 非活动时段，仍按 10 分钟核对点唤醒并执行只读核对，不拖到次日 09:00。
+        self.now += 300
+        self.assertEqual(await self.engine.next_check_delay(), 300)
+        self.now += 300
+        self.client.comment_visibility.return_value = Visibility.LISTED
+        self.assertFalse(await self.engine.check_due_visibility())
+        self.client.comment_visibility.assert_awaited_once_with("BV1234567890", "9988", "1001")
+
+    async def test_multi_part_video_skip_reason_is_distinct_from_missing_content(self):
+        await self.engine.start()
+        multi = replace(ITEM, bvid="BV0000000001")
+        empty = replace(ITEM, bvid="BV0000000002")
+        self.client.recommended.return_value = [multi, empty]
+        self.client.understand.side_effect = [
+            (multi, Evidence("multi_part", "")),
+            (empty, Evidence("unavailable", "")),
+        ]
+        await self.engine.round()
+        rows = {r["bvid"]: json.loads(r["detail"])["reason"] for r in self.store.page_records("1001", "visits", "", 1)["rows"]}
+        self.assertEqual(rows[multi.bvid], "多 P 视频暂时跳过")
+        self.assertEqual(rows[empty.bvid], "缺少足够的摘要或字幕")
 
     async def test_preview_bypasses_autonomous_desire_and_never_publishes(self):
         self.cfg.browse.autonomous_enabled = True

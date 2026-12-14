@@ -472,6 +472,80 @@ class HostModelRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r[0] for r in db.execute("SELECT outcome FROM model_calls ORDER BY id")],
                              ["timeout", "success"])
 
+    async def test_weighted_candidate_budget_gives_primary_headroom_and_avoids_outer_cancel(self):
+        self.cfg.model.review_timeout_seconds = 1
+        seen_timeouts = []
+
+        async def generate(prompt, *, model, timeout_ms, **kwargs):
+            seen_timeouts.append((model, timeout_ms))
+            if model == "utils":
+                await asyncio.Event().wait()
+            # 模拟主候选在剩余 35% 预算内返回，不应被外层 wait_for 竞态误取消。
+            await asyncio.sleep(0.05)
+            return {"success": True, "response": support()}
+
+        self.host.side_effect = generate
+        result = await self.engine._check_support("正文", {"text": "依据"}, self.cfg)
+        self.assertTrue(result["supported"])
+        self.assertEqual([m for m, _ in seen_timeouts], ["utils", "replyer"])
+        # 首候选分配约 65%（>55%）的复核预算，避免 45s 被拦腰砍成 22.5s。
+        self.assertGreater(seen_timeouts[0][1], 5550)
+        with self.engine.store.connect() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT outcome FROM model_calls ORDER BY id")],
+                             ["timeout", "success"])
+
+    async def test_candidate_bad_fast_schema_falls_back_to_primary_and_marks_failed(self):
+        self.cfg.model.candidates = ["local/step-5"]
+
+        async def generate(prompt, **kwargs):
+            reply = "{}" if kwargs.get("model") == "utils" else answer(comment="")
+            return {"success": True, "response": reply}
+
+        self.host.side_effect = generate
+        decision, _, error = await self.engine._evaluate_video(
+            "1", ITEM, EVIDENCE, self.cfg, "好奇", "publish", False, True,
+        )
+        self.assertIsNotNone(decision, error)
+        self.assertEqual(self.tasks_called(), ["utils", "replyer"])
+        with self.engine.store.connect() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT outcome FROM model_calls ORDER BY id")],
+                             ["failed", "success"])
+        # 快速模型给出合法的“不保留候选”时应立即生效，不切主模型。
+        self.host.reset_mock()
+        self.host.side_effect = None
+        self.host.return_value = {"success": True, "response": answer(should_comment=False, comment="", evidence_quote="")}
+        declined, _, _ = await self.engine._evaluate_video(
+            "1", ITEM, EVIDENCE, self.cfg, "好奇", "publish", False, True,
+        )
+        self.assertFalse(declined.should_comment)
+        self.assertEqual(self.tasks_called(), ["utils"])
+
+    async def test_candidate_fast_timeout_leaves_budget_for_primary(self):
+        self.cfg.model.candidates = ["local/step-5"]
+        self.cfg.model.timeout_seconds = 120
+        self.cfg.model.decision_budget_seconds = 240
+        real_wait = asyncio.wait_for
+
+        async def accelerated(aw, timeout):
+            return await real_wait(aw, timeout=timeout / 100)
+
+        async def generate(prompt, **kwargs):
+            if kwargs.get("model") == "utils":
+                await asyncio.Event().wait()
+            await asyncio.sleep(0.15)
+            return {"success": True, "response": answer(comment="")}
+
+        self.host.side_effect = generate
+        with patch("asyncio.wait_for", accelerated):
+            decision, _, error = await self.engine._evaluate_video(
+                "1", ITEM, EVIDENCE, self.cfg, "好奇", "publish", False, True,
+            )
+        self.assertIsNotNone(decision, error)
+        self.assertEqual(self.tasks_called(), ["utils", "replyer"])
+        with self.engine.store.connect() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT outcome FROM model_calls ORDER BY id")],
+                             ["timeout", "success"])
+
     async def test_review_retries_bad_schema_and_honors_a_valid_rejection(self):
         malformed = json.dumps({"supported": True, "kind": [], "reason": "格式错误"})
         self.host.side_effect = [{"success": True, "response": raw} for raw in (malformed, support(False), support(False))]
@@ -559,6 +633,7 @@ class SharePolishTests(unittest.IsolatedAsyncioTestCase):
             self.plugin.client = SimpleNamespace(uid="1")
             generate = AsyncMock(side_effect=[
                 {"success": True, "response": "fast-ok"},
+                {"success": True, "response": "candidate-fast-ok"},
                 {"success": False, "error": "utils unavailable"},
                 {"success": True, "response": "primary-ok"},
                 {"success": True, "response": "comment-ok"},
@@ -569,25 +644,30 @@ class SharePolishTests(unittest.IsolatedAsyncioTestCase):
             )
             cfg = AutopilotConfig.model_validate({"model": {"candidates": ["primary-model"]}})
             self.assertEqual(cfg.model.fast_task, "utils")
-            # 轻量阶段先走 utils 工具任务
+            # 轻量阶段（含候选初筛）先走 utils 工具任务
             res1 = await BilibiliAutopilotPlugin._generate(
                 self.plugin, [{"role": "system", "content": "[autopilot:browse_decision]"}], cfg
             )
             self.assertEqual(res1, "fast-ok")
             self.assertEqual(generate.await_args_list[0].kwargs["model"], "utils")
+            res_cand = await BilibiliAutopilotPlugin._generate(
+                self.plugin, [{"role": "system", "content": "[autopilot:candidate]"}], cfg
+            )
+            self.assertEqual(res_cand, "candidate-fast-ok")
+            self.assertEqual(generate.await_args_list[1].kwargs["model"], "utils")
             # 快速任务失败后自动回退到主任务候选模型
             res2 = await BilibiliAutopilotPlugin._generate(
                 self.plugin, [{"role": "system", "content": "[autopilot:evidence_review]"}], cfg
             )
             self.assertEqual(res2, "primary-ok")
-            self.assertEqual(generate.await_args_list[1].kwargs["model"], "utils")
-            self.assertEqual(generate.await_args_list[2].kwargs["model_name"], "primary-model")
+            self.assertEqual(generate.await_args_list[2].kwargs["model"], "utils")
+            self.assertEqual(generate.await_args_list[3].kwargs["model_name"], "primary-model")
             # 评论正文创作阶段直接使用主任务
             res3 = await BilibiliAutopilotPlugin._generate(
                 self.plugin, [{"role": "system", "content": "[autopilot:comment_decision]"}], cfg
             )
             self.assertEqual(res3, "comment-ok")
-            self.assertEqual(generate.await_args_list[3].kwargs["model_name"], "primary-model")
+            self.assertEqual(generate.await_args_list[4].kwargs["model_name"], "primary-model")
 
     async def test_unfounded_polish_is_reviewed_and_fallback_recorded(self):
         self.plugin._generate = AsyncMock(side_effect=[

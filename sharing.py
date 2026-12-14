@@ -6,6 +6,8 @@ import asyncio
 import json
 import time
 
+import httpx
+
 from .config import AutopilotConfig
 from .models import DecisionValidationError, VideoItem
 from .state import StateStore
@@ -118,9 +120,13 @@ class VideoSharer:
                 if not self.can_send() or self.get_config() != cfg:
                     return None
             try:
-                message = await asyncio.wait_for(self.read_card(group_id, message_id), timeout=3)
-            except (asyncio.TimeoutError, ConnectionError):
+                message = await asyncio.wait_for(self.read_card(group_id, message_id), timeout=4)
+            except (asyncio.TimeoutError, ConnectionError, httpx.HTTPError):
                 continue
+            except Exception as exc:
+                if getattr(exc, "code", None) == "E_TIMEOUT":
+                    continue
+                raise
             if message is not None:
                 return message
         return None
@@ -175,7 +181,7 @@ class VideoSharer:
                         detail = f"{card_label}未取得 QQ 发送回执，结果待核对；未发送分享感想，不会自动重发"
                     else:
                         phase = f"{card_label}群记录核对"
-                        message = await asyncio.wait_for(self._read_receipt(group_id, message_id, cfg), timeout=10)
+                        message = await asyncio.wait_for(self._read_receipt(group_id, message_id, cfg), timeout=16)
                         status = card_receipt_outcome(message, card, group_id, message_id)
                         post_started = False
                         if status != "sent":
@@ -185,7 +191,9 @@ class VideoSharer:
                             ) + "；未发送分享感想，不会自动重发"
                             await asyncio.to_thread(self.store.finish_share, uid, item.bvid, group_id, status, detail, message_id)
                             lines.append(f"{SHARE_OUTCOMES[status]}：QQ 群 {group_id}；{detail}")
-                            break
+                            if status == "failed":
+                                break
+                            continue
                         card_sent = True
                         post_started = False
                         await asyncio.to_thread(self.store.mark_share_card_sent, uid, item.bvid, group_id, message_id)

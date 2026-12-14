@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import asyncio
 import contextlib
 import json
+import sqlite3
 import unittest
 
 from local_bilibili_autopilot.engine import Autopilot
@@ -106,6 +107,120 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         self.client.publish.assert_not_awaited()
         self.plugin.engine.generate.assert_not_awaited()
         self.assertEqual(await self.plugin.autopilot_records(kind="attempts"), records)
+
+    async def test_manual_visibility_check_stays_within_host_webui_rpc_timeout(self):
+        from local_bilibili_autopilot.client import _visibility_request_timeout
+        store = self.plugin.engine.store
+        with store.connect() as db:
+            db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?)", ("1", ITEM.bvid, 1, "实际评论", "a", "sent", "9988"))
+        observed = []
+
+        async def record_timeout(bvid, rpid, uid):
+            observed.append(_visibility_request_timeout.get())
+            return "访客最新首页可见"
+
+        self.client.comment_visibility.side_effect = record_timeout
+        res = await self.plugin.autopilot_check_comment()
+        self.assertTrue(res["ok"])
+        self.assertEqual(observed, [2.5])
+        self.assertEqual(_visibility_request_timeout.get(), 5.0)
+
+    async def test_manual_visibility_check_budgets_db_and_network_together(self):
+        import time
+        from unittest.mock import patch
+        from local_bilibili_autopilot.client import _visibility_request_timeout
+
+        observed = []
+
+        def slow_db(*args):
+            time.sleep(0.25)
+            return {"ts": 1, "bvid": ITEM.bvid, "rpid": "9988"}
+
+        async def slow_visibility(bvid, rpid, uid):
+            observed.append(_visibility_request_timeout.get())
+            await asyncio.sleep(1.0)
+            return "访客最新首页可见"
+
+        self.client.comment_visibility.side_effect = slow_visibility
+        with (
+            patch.object(self.plugin, "MANUAL_VISIBILITY_TOTAL_BUDGET", 0.6),
+            patch.object(self.plugin.engine.store, "latest_submitted_comment", side_effect=slow_db),
+        ):
+            started = time.monotonic()
+            res = await self.plugin.autopilot_check_comment()
+            elapsed = time.monotonic() - started
+        self.assertFalse(res["ok"])
+        self.assertIn("暂时无法判断", res["message"])
+        self.assertLess(elapsed, 0.9)
+        self.assertEqual(len(observed), 1)
+        self.assertLess(observed[0], 2.5)
+        self.assertEqual(_visibility_request_timeout.get(), 5.0)
+        self.client.publish.assert_not_awaited()
+
+    async def test_manual_visibility_check_reports_busy_and_recovers(self):
+        from unittest.mock import patch
+
+        store = self.plugin.engine.store
+        with store.connect() as db:
+            db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?)", ("1", ITEM.bvid, 1, "评论", "a", "sent", "9988"))
+        connect = store.connect
+        # 临时 WAL 库，缩短 SQLite 等锁时间，保留真实的异常路径。
+        with contextlib.closing(sqlite3.connect(store.path)) as blocker:
+            blocker.execute("PRAGMA locking_mode=EXCLUSIVE")
+            blocker.execute("BEGIN EXCLUSIVE")
+            with patch.object(store, "connect", side_effect=lambda **kw: connect(timeout=0.05)):
+                result = await self.plugin.autopilot_check_comment()
+            self.assertFalse(result["ok"])
+            self.assertIn("稍后再试", result["message"])
+            self.assertFalse(self.plugin._store_tasks)
+            self.client.comment_visibility.assert_not_awaited()
+        self.client.comment_visibility.return_value = "访客最新首页可见"
+        self.assertTrue((await self.plugin.autopilot_check_comment())["ok"])
+        self.client.comment_visibility.assert_awaited_once_with(ITEM.bvid, "9988", "1")
+
+    async def test_manual_visibility_check_does_not_mask_unrelated_db_errors(self):
+        from unittest.mock import patch
+
+        with patch.object(self.plugin.engine.store, "latest_submitted_comment") as read:
+            read.side_effect = sqlite3.OperationalError("database table is locked: attempts")
+            self.assertFalse((await self.plugin.autopilot_check_comment())["ok"])
+            read.side_effect = sqlite3.OperationalError("no such table: attempts")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+                await self.plugin.autopilot_check_comment()
+        self.client.comment_visibility.assert_not_awaited()
+
+    async def test_manual_visibility_check_db_timeout_tracks_thread_until_unload(self):
+        import threading
+        from unittest.mock import patch
+
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+
+        def blocked_db(uid):
+            entered.set()
+            release.wait(timeout=5)
+            closed.set()
+            return {"ts": 1, "bvid": ITEM.bvid, "rpid": "9988"}
+
+        with (
+            patch.object(self.plugin, "MANUAL_VISIBILITY_TOTAL_BUDGET", 0.15),
+            patch.object(self.plugin.engine.store, "latest_submitted_comment", side_effect=blocked_db),
+        ):
+            res = await self.plugin.autopilot_check_comment()
+        self.assertFalse(res["ok"])
+        self.assertIn("读取本地评论记录超时", res["message"])
+        self.assertTrue(entered.is_set())
+        self.client.comment_visibility.assert_not_awaited()
+        self.assertTrue(self.plugin._store_tasks)
+
+        unload_task = asyncio.create_task(self.plugin.on_unload())
+        await asyncio.sleep(0.05)
+        self.assertFalse(unload_task.done())
+        release.set()
+        await asyncio.wait_for(unload_task, timeout=2)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(self.plugin._store_tasks, set())
 
     async def test_visibility_overview_and_rows_do_not_query_platform(self):
         store = self.plugin.engine.store

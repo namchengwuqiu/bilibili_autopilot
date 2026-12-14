@@ -95,6 +95,20 @@ class ActivityTests(unittest.TestCase):
         for word in ("%", "_", "' OR 1=1 --"):
             self.assertEqual(self.query(query=word)["records"], [])
 
+    def test_full_bvid_filters_by_id_before_limit_not_title_or_comment(self):
+        target = "BV1xx411c7mD"
+        self.store.visit("1", target, "publish", NOW-100, "skipped", self.detail)
+        self.attempt("sent", bvid=target, ts=NOW-90)
+        self.store.visit("1", "BV1xx411c7md", "publish", NOW-1, "skipped", self.detail)
+        self.store.visit("1", BV, "publish", NOW-2, "skipped", json.dumps({"title": target}))
+        self.attempt("sent", text=f"标题提到 {target}")
+        self.attempt("sent", uid="2", bvid=target, ts=NOW-1)
+        result = self.query(query="bv" + target[2:], limit=2)
+        self.assertEqual([(r["bvid"], r["kind"]) for r in result["records"]],
+                         [(target, "comments"), (target, "browse")])
+        self.assertFalse(result["has_more"])
+        self.assertEqual(self.query(query="BV1XX411C7MD")["records"], [])
+
     def test_time_window_order_and_limit_are_explicit(self):
         self.attempt("sent", bvid="old", ts=NOW-8*86400)
         self.attempt("sent", bvid="new", ts=NOW-2)
@@ -226,6 +240,85 @@ class ActivityToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.plugin.inject_history_facts(session_id="s", reply_message_id="124"),
                              {"action": "continue"})
             query.assert_not_called()
+
+    async def test_automatic_bvid_query_limits_before_ranking_and_never_falls_back(self):
+        target = "BV1xx411c7mD"
+        self.store.visit("1", target, "publish", NOW-120, "skipped", '{"title":"TARGET_ONLY"}')
+        for i in range(8):
+            self.store.visit("1", f"BV{i:010d}", "publish", NOW-i-1, "skipped", '{"title":"UNRELATED"}')
+        for i, question in enumerate((
+            f"你在B站看过 {target} 吗？", f"你看过{target}吗？", f"{target}，你看过吗？",
+            f"你看过 https://www.bilibili.com/video/{target}/?p=1 吗？", f"你在{target}下评论过吗？",
+            "你在B站看过 BV9876543210 吗？",
+        )):
+            with self.subTest(question=question):
+                await self.plugin.track_history_turn(session_id="s", items=message_items(str(i), question))
+                result = await self.plugin.inject_history_facts(session_id="s", reply_message_id="", match_text=question)
+                prompt = result["modified_kwargs"]["extra_prompt"]
+                self.assertEqual("TARGET_ONLY" in prompt, target in question)
+                self.assertNotIn("UNRELATED", prompt)
+                if target not in question:
+                    self.assertIn('"records": []', prompt)
+
+    async def test_ambiguous_or_unrelated_messages_do_not_query_the_store(self):
+        with patch("local_bilibili_autopilot.plugin.query_activity") as query:
+            for i, question in enumerate((
+                "今天在B站看了几个视频。", "昨天在B站看了几集动画，晚上吃什么？",
+                "小明，昨天在B站看了什么？", "小王说，今天在B站看了什么？",
+                "小明昨天在B站看了什么？", "B站这个视频有多少人看过？",
+                "B站有没有人看过这个视频？", "我想知道小王的B站浏览记录",
+                "你看过BV1234567890和BV9876543210吗？", "你在B站看过 BV123 吗？",
+                "你在B站看过 BV12345678901 吗？", "B站历史记录，怎么删除？",
+            )):
+                with self.subTest(question=question):
+                    await self.plugin.track_history_turn(session_id="s", items=message_items(str(i), question))
+                    for reply_id in ("", str(i)):
+                        result = await self.plugin.inject_history_facts(
+                            session_id="s", reply_message_id=reply_id, match_text=question)
+                        self.assertEqual(result, {"action": "continue"})
+            query.assert_not_called()
+
+    async def test_unquoted_reply_handoff_matches_via_match_text_without_leaking(self):
+        self.store.visit("1", BV, "publish", NOW-10, "skipped", json.dumps({
+            "title": "星穹铁道剧情解析", "source": "字幕", "reason": "世界观细节很有意思",
+        }))
+        question = "我想看看麦麦今天在B站刷了什么"
+        await self.plugin.track_history_turn(session_id="s", items=message_items("123", question))
+        # 普通不引用回复（reply_message_id=""）在 match_text 不一致或为空时不注入，避免串题。
+        self.assertEqual(await self.plugin.inject_history_facts(session_id="s", reply_message_id="", match_text=""),
+                         {"action": "continue"})
+        self.assertEqual(await self.plugin.inject_history_facts(session_id="s", reply_message_id="", match_text="别人插的一句话"),
+                         {"action": "continue"})
+        # match_text 与最新问题一致时，支持回复前补查并交给回复模型。
+        res = await self.plugin.inject_history_facts(session_id="s", reply_message_id="", match_text=question)
+        self.assertIn("星穹铁道剧情解析", res["modified_kwargs"]["extra_prompt"])
+        # 礼貌请求句式（含“能不能”）也能识别为询问机器人活动并正常补查。
+        polite_q = "你能不能告诉我今天在B站看了什么？"
+        await self.plugin.track_history_turn(session_id="s", items=message_items("124", polite_q))
+        res = await self.plugin.inject_history_facts(session_id="s", reply_message_id="", match_text=polite_q)
+        self.assertIn("星穹铁道剧情解析", res["modified_kwargs"]["extra_prompt"])
+        # 平台操作/隐私咨询、观点讨论、用户自述与第三人称描述，每条用独立 msg_id，均不应自动注入私有浏览历史。
+        non_history_cases = (
+            "B站评论怎么删除？",
+            "怎么关闭 B站 推荐通知？",
+            "B站历史记录在哪清空？",
+            "B站历史记录会被别人看到吗？",
+            "你觉得B站评论区的氛围好吗？",
+            "我在B站看了麦麦同款鼠标的评测",
+            "B站有没有什么好看的视频？",
+            "朋友在B站刷到一个超好笑的视频",
+        )
+        for index, non_history_q in enumerate(non_history_cases):
+            with self.subTest(question=non_history_q):
+                await self.plugin.track_history_turn(session_id="s", items=message_items(f"125-{index}", non_history_q))
+                res = await self.plugin.inject_history_facts(session_id="s", reply_message_id="", match_text=non_history_q)
+                self.assertEqual(res, {"action": "continue"})
+        # 即使原问题不触发自动补查，Planner 显式调用历史查询工具后仍正常交接真实事实。
+        vague_q = "关于那个星穹铁道的解析你还有印象吗？"
+        await self.plugin.track_history_turn(session_id="s", items=message_items("126", vague_q))
+        await self.plugin.tool_history(stream_id="s", query="星穹铁道")
+        res = await self.plugin.inject_history_facts(session_id="s", reply_message_id="", match_text=vague_q)
+        self.assertIn("星穹铁道剧情解析", res["modified_kwargs"]["extra_prompt"])
 def message_items(key="123", text="今天在B站看了些什么呀"):
     return [{"item_type": "UserMessageItem", "parts": [
         {"type": "text", "text": f'<message msg_id="{key}" time="16:22:55" user="网友">\n{text}'},
@@ -279,10 +372,32 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.handoff.prompt("s", "123", "1"), "")
 
     def test_activity_question_scope(self):
-        for text in ("你刚才还刷了什么 B 站视频？", "今天在b站评论了什么", "bilibili历史记录"):
-            self.assertTrue(is_activity_question(text))
-        for text in ("我今天刷了B站", "我要18点半才下班", "你觉得B站怎么样", "怎么登录B站"):
-            self.assertFalse(is_activity_question(text))
+        for text in (
+            "你刚才还刷了什么 B 站视频？", "今天在b站评论了什么", "bilibili历史记录",
+            "我想看看麦麦今天在B站刷了什么", "你能不能告诉我今天在B站看了什么？",
+            "你在B站评论区评论了什么？", "我今天在B站刷到一个视频，你在B站看过吗？",
+            "帮我查一下你的B站浏览记录", "你今天有没有在B站看视频？", "最近你在B站回复了谁？",
+        ):
+            self.assertTrue(is_activity_question(text), text)
+        for text in (
+            "我今天刷了B站", "我要18点半才下班", "你觉得B站怎么样", "怎么登录B站",
+            "B站评论怎么删除？", "怎么关闭 B站 推荐通知？", "B站历史记录在哪清空？",
+            "我刚才在B站刷到一个好笑的视频", "B站评论区最近好吵",
+            "B站历史记录会被别人看到吗？", "B站历史记录能保存多久？", "B站历史记录在哪里看？",
+            "你觉得B站评论区的氛围好吗？", "我在B站看了麦麦同款鼠标的评测",
+            "今天在B站看了个超搞笑的视频呀", "B站有没有什么好看的视频？",
+            "大家都在B站看了什么？", "帮我看看我的B站浏览记录", "你朋友在B站评论了什么？",
+        ):
+            self.assertFalse(is_activity_question(text), text)
+
+    def test_action_at_start_is_not_a_polite_request_prefix(self):
+        for text in (
+            "你看了哪些B站视频？", "你看过这个B站视频吗？", "麦麦看过这个B站视频吗？",
+            "你发过哪些B站评论？", "你在B站看过什么？", "请问你在B站看过什么？",
+            "麦麦，今天在B站看了什么？", "你有在B站看过什么视频吗？",
+            "最近刷了什么 B 站视频？", "今天在B站看了几条视频？", "你在B站看了什么？</message>",
+        ):
+            self.assertTrue(is_activity_question(text), text)
 
     def test_long_platform_message_id_uses_host_alias(self):
         raw = "ROBOT1.0_long_platform_message_id"
