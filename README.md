@@ -2,7 +2,7 @@
 
 <p align="center"><img src="icon.png" width="128" height="128" alt="B站自主浏览与评论图标"></p>
 
-> **Version:** 0.9.0 · MaiBot 1.3.10～1.4.10 · Python ≥ 3.10 · SDK ≥ 2.12.0
+> **Version:** 0.9.0 · MaiBot 1.3.10～1.4.11 · Python ≥ 3.10 · SDK ≥ 2.12.0
 
 麦麦独立插件 `local.bilibili-autopilot`（归类为 `integration`）。登录指定 B 站账号后，默认自动进入自主模式：麦麦会结合自身人设、兴趣、时段与近期反馈自主决定是否刷 B 站，阅读视频摘要或字幕后判断是否发表评论、跟进回复或分享到 QQ 群。
 
