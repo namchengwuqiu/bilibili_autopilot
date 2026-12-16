@@ -232,7 +232,7 @@
             },
             {
               "type": "stat",
-              "label": "下次自主检查",
+              "label": "下次检查",
               "value": {
                 "source": "overview",
                 "field": "next_check"

@@ -609,7 +609,7 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                         await self.engine.pause(str(exc))
                 if self.engine is not None and not self.engine.paused and self.config.plugin.enabled:
                     if await self.engine.check_due_visibility():
-                        self.ctx.logger.warning("B站连续多条评论展示异常，已暂缓一级评论。请查看插件管理页，核对后手动 start 恢复")
+                        self.ctx.logger.warning("B站连续多条评论展示异常，已暂缓一级评论。30 分钟后自动复查")
                     if self.config.replies.enabled:
                         await self.engine.reply_round()
                     with self.engine.scheduled_tick():
@@ -684,16 +684,17 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         usage = daily_usage[0]
         busy = self._job is not None and not self._job.done()
         candidate_count = snapshot["candidate_count"]
+        held = cfg.comment.publish_enabled and stats["visibility_hold"]
+        state = "自主运行中" if cfg.browse.autonomous_enabled else "定时运行中"
+        if self.engine.paused:
+            state = "已暂停"
+        elif held:
+            state = "浏览中 · 一级评论暂缓"
         return {
             "account": f"{self.client.name}（UID {uid}）" if uid else "尚未登录，可在本页扫码登录",
-            "state": "已暂停"
-            if self.engine.paused
-            else "自主运行中"
-            if cfg.browse.autonomous_enabled
-            else "定时运行中",
-            "mode": ("评论及跟进回复暂缓（发送结果待核对，浏览继续）"
-                     if stats["unresolved"] else "展示异常，暂缓一级评论，核对后手动 start 恢复"
-                     if stats["visibility_hold"] else "允许自动评论") if cfg.comment.publish_enabled else "仅预览评论",
+            "state": state,
+            "mode": (self.engine.publication_hold(stats) or "允许自动评论")
+            if cfg.comment.publish_enabled else "仅预览评论",
             "visibility": visibility,
             "candidate_pool": f"{candidate_count} / {cfg.browse.backlog_max_items}；可发送时独立选片，可选择不评论；候选不保证发送",
             "comment_cooldown": (self.engine.publication_hold(stats)
@@ -724,7 +725,8 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             "choice": ("去浏览：" if choice["should_browse"] else "暂时不刷：") + choice["reason"]
             if choice
             else "尚未产生自主决定",
-            "next_check": self.engine.next_check_status(choice, cfg),
+            "next_check": self.engine.visibility_recheck_status(stats)
+            if held and not self.engine.paused else self.engine.next_check_status(choice, cfg),
             "check_range": f"{(cfg.browse.interval_seconds + 59) // 60}～{cfg.browse.max_check_minutes} 分钟",
             "job": f"执行中：{self._job_action}" if busy else "暂无手动任务",
             "operation": self._last_operation,

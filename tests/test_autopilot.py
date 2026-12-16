@@ -109,6 +109,96 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.reserve(uid, ITEM.bvid, "新评论", self.now, 0, 12, 0, .88), "reserved")
         self.client.publish.assert_not_awaited()
 
+    def seed_visibility_hold(self, held):
+        uid = self.client.uid
+        with self.store.connect() as db:
+            for i in range(3):
+                checked = held - i * 2700
+                db.execute("INSERT INTO comment_checks VALUES (?,?,?,?,?,?,?,?)",
+                           (uid, f"BV{i:010d}", str(9000+i), checked-2400, 0, checked, "DIFFERENT", "DIFFERENT"))
+        self.store.set_meta("visibility_hold:" + uid, str(held))
+
+    async def test_legacy_hold_rechecks_old_comments_without_posting_or_clearing_unknown(self):
+        await self.engine.start()
+        self.seed_visibility_hold(self.now - 4 * 86400)
+        uid = self.client.uid
+        self.store.set_meta("visibility_hold:other", str(self.now))
+        with self.store.connect() as db:
+            db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?)",
+                       (uid, ITEM.bvid, self.now, "待核对", "digest", "unknown", ""))
+        await self.engine.initialize()
+        self.client.comment_visibility.side_effect = [Visibility.OLDER, Visibility.LISTED, Visibility.OLDER]
+        await self.engine.check_due_visibility()
+        self.assertEqual(self.client.comment_visibility.await_count, 3)
+        stats = self.store.stats(uid, 0)
+        self.assertFalse(stats["visibility_hold"])
+        self.assertTrue(self.store.stats("other", 0)["visibility_hold"])
+        self.assertEqual(stats["unresolved"], [ITEM.bvid])
+        self.assertEqual(float(self.store.control()["visibility_reset:" + uid]), self.now)
+        self.client.publish.assert_not_awaited()
+        self.generate.assert_not_awaited()
+
+    async def test_recheck_requires_all_targets_and_persists_retry_time(self):
+        await self.engine.start()
+        self.seed_visibility_hold(self.now - 1800 + 15)
+        uid = self.client.uid
+        self.assertEqual(await self.engine.next_check_delay(), 15)
+        await self.engine.check_due_visibility()
+        self.client.comment_visibility.assert_not_awaited()
+        self.now += 15
+        failures = (Visibility.DIFFERENT, Visibility.AUTHOR, Visibility.MISSING, Visibility.CLOSED,
+                    Visibility.LOCATED, Visibility.UNKNOWN, asyncio.TimeoutError())
+        for index, failure in enumerate(failures):
+            with self.subTest(failure=failure):
+                self.client.comment_visibility.side_effect = [Visibility.LISTED, failure]
+                await self.engine.check_due_visibility()
+                self.assertTrue(self.store.stats(uid, 0)["visibility_hold"])
+                await self.engine.initialize()
+                delay = 3600 if index == 0 else 7200
+                self.assertEqual(self.store.next_check_time(uid, self.now), self.now + delay)
+                self.now += delay - 1
+                await self.engine.check_due_visibility()
+                self.now += 1
+        self.client.comment_visibility.side_effect = None
+        self.client.comment_visibility.return_value = Visibility.OLDER
+        await self.engine.check_due_visibility()
+        self.assertFalse(self.store.stats(uid, 0)["visibility_hold"])
+        self.assertNotIn("visibility_retry:" + uid, self.store.control())
+        self.client.publish.assert_not_awaited()
+
+    async def test_missing_history_retries_and_stale_recheck_cannot_release_new_hold(self):
+        await self.engine.start()
+        uid = self.client.uid
+        held = str(self.now - 86400)
+        self.store.set_meta("visibility_hold:" + uid, held)
+        await self.engine.check_due_visibility()
+        self.assertEqual(self.store.next_check_time(uid, self.now), self.now + 3600)
+        self.client.comment_visibility.assert_not_awaited()
+        await self.engine.start()
+        self.seed_visibility_hold(self.now)
+        self.now += 1800
+        self.assertFalse(self.store.finish_visibility_recheck(uid, self.now, expected_hold=held, passed=True))
+        self.assertTrue(self.store.stats(uid, 0)["visibility_hold"])
+
+    async def test_pause_or_disabled_tracking_prevents_auto_release(self):
+        await self.engine.start()
+        self.seed_visibility_hold(self.now - 86400)
+        self.cfg.comment.track_visibility = False
+        await self.engine.check_due_visibility()
+        self.client.comment_visibility.assert_not_awaited()
+        self.cfg.comment.track_visibility = True
+
+        async def pause_while_reading(*args):
+            await self.engine.pause("手动暂停", kind="manual")
+            return Visibility.LISTED
+
+        self.client.comment_visibility.side_effect = pause_while_reading
+        await self.engine.check_due_visibility()
+        await self.engine.check_due_visibility()
+        self.client.comment_visibility.assert_awaited_once()
+        self.assertTrue(self.store.stats(self.client.uid, 0)["visibility_hold"])
+        self.assertTrue(self.engine.paused)
+
     async def test_manual_start_from_paused_preserves_visibility_hold_until_second_start(self):
         await self.engine.start()
         uid = self.client.uid

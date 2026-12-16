@@ -354,6 +354,17 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.plugin.autopilot_command("/bili_auto pause"))["ok"])
         self.assertEqual(self.plugin.engine.store.control()["pause_kind"], "manual")
 
+    async def test_overview_shows_hold_and_recheck_time_without_network(self):
+        await self.plugin.engine.start()
+        now = datetime(2026, 12, 16, 10, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        self.plugin.engine.clock = lambda: now
+        self.plugin.engine.store.set_meta("visibility_hold:1", str(now))
+        overview = await self.plugin.autopilot_overview()
+        self.assertIn("一级评论暂缓", overview["state"])
+        self.assertEqual(overview["next_check"], "12-16 10:30 复查展示")
+        self.assertIn("复查", overview["mode"])
+        self.client.comment_visibility.assert_not_awaited()
+
     async def test_unresolved_post_displays_send_hold_without_pausing_browsing(self):
         await self.plugin.engine.start()
         store = self.plugin.engine.store

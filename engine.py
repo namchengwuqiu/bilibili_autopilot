@@ -323,25 +323,59 @@ class Autopilot:
         cfg = self.get_config().model_copy(deep=True)
         return cfg.plugin.enabled and cfg.comment.publish_enabled and not self.paused and cfg.comment.track_visibility
 
+    async def _read_visibility(self, row: Dict[str, Any], uid: str) -> Visibility:
+        try:
+            return await asyncio.wait_for(self.client.comment_visibility(row["bvid"], row["rpid"], uid), 16)
+        except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
+            return Visibility.UNKNOWN
+
     async def check_due_visibility(self) -> bool:
-        """借用现有调度，每轮最多核对一条；纯只读核对，不受活动时段限制，不触发模型或重发。"""
+        """优先核对新评论，空闲时复查展示保护。只读平台，返回是否刚触发保护。"""
         cfg = self.get_config().model_copy(deep=True)
         uid = self.client.uid
-        if not uid or self.lock.locked() or not self._can_track_visibility():
+        revision = self._control_revision
+
+        def current() -> bool:
+            return (revision == self._control_revision and self.client.uid == uid
+                    and self._can_track_visibility() and self.get_config() == cfg)
+
+        if not uid or self.lock.locked() or not current():
             return False
         async with self.lock:
             row = await asyncio.to_thread(self.store.due_check, uid, self.clock())
-            if not row or self.client.uid != uid or not self._can_track_visibility() or self.get_config() != cfg:
+            if not current():
                 return False
-            try:
-                result = await asyncio.wait_for(self.client.comment_visibility(row["bvid"], row["rpid"], uid), 16)
-            except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
-                result = Visibility.UNKNOWN
-            if self.client.uid != uid or not self._can_track_visibility() or self.get_config() != cfg:
+            if row:
+                result = await self._read_visibility(row, uid)
+                if not current():
+                    return False
+                return await asyncio.to_thread(
+                    self.store.record_check, row, result, self.clock(), cfg.comment.visibility_pause_after
+                )
+
+            pending = await asyncio.to_thread(self.store.due_visibility_recheck, uid, self.clock())
+            if not pending:
                 return False
-            return await asyncio.to_thread(
-                self.store.record_check, row, result, self.clock(), cfg.comment.visibility_pause_after
+            held, targets = pending
+            # 仅按编号可查且仍处于第一页时间范围内，不足以判断展示差异已经消失。
+            passed = bool(targets)
+            for target in targets:
+                if not current():
+                    return False
+                result = await self._read_visibility(target, uid)
+                if result not in (Visibility.LISTED, Visibility.OLDER):
+                    passed = False
+                    break
+            if not current():
+                return False
+            released = await asyncio.to_thread(
+                self.store.finish_visibility_recheck, uid, self.clock(), expected_hold=held, passed=passed
             )
+            if released:
+                logging.getLogger(__name__).info("B站展示复查通过，已自动解除一级评论保护（%d 条）", len(targets))
+            elif not passed:
+                logging.getLogger(__name__).warning("B站展示复查未通过，保留一级评论保护，下次复查时间见管理页")
+            return False
 
     async def reply_round(self, preview: bool = False) -> str:
         if self.lock.locked():
@@ -747,10 +781,22 @@ class Autopilot:
                 raise error
         return f"{item.bvid} 跳过：{reason}"
 
+    def visibility_recheck_status(self, stats: Dict[str, Any]) -> str:
+        cfg = self.get_config()
+        if self.paused:
+            return "恢复运行后复查"
+        if not self._can_track_visibility():
+            return "自动复查已关闭"
+        due = stats["visibility_recheck_at"]
+        if due <= self.clock():
+            return "已到展示复查时间"
+        when = datetime.fromtimestamp(due, ZoneInfo(cfg.browse.timezone)).strftime("%m-%d %H:%M")
+        return f"{when} 复查展示"
+
     def publication_hold(self, stats: Dict[str, Any]) -> str:
         if not stats["unresolved"]:
             if stats.get("visibility_hold"):
-                return "连续多条评论展示异常，仅暂缓一级评论。核对记录后手动 start 恢复"
+                return "连续多条评论展示异常，仅暂缓一级评论。" + self.visibility_recheck_status(stats)
             return ""
         return (
             "发送结果待核对：" + "、".join(stats["unresolved"])

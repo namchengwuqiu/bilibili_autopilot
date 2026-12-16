@@ -19,6 +19,10 @@ from .models import IncomingReply, VideoItem, Visibility, next_local_day, normal
 RETRY_OUTCOMES = {"read_error", "model_error", "model_timeout", "invalid_decision"}
 MAX_FAILURES = 3  # 首次失败之后，最多再检查两次。
 RETRY_INTERVAL = 600
+VISIBILITY_FIRST_CHECK = 30 * 60
+VISIBILITY_FIRST_RETRY = 3600
+VISIBILITY_LATER_RETRY = 2 * 3600
+ADVERSE_VISIBILITY = {Visibility.DIFFERENT.name, Visibility.AUTHOR.name, Visibility.MISSING.name}
 
 
 class StateStore:
@@ -721,11 +725,13 @@ class StateStore:
             "SELECT count(*) FROM analyses WHERE uid=? AND kind='reply' AND ts>=?", (uid, day_start)
         ).fetchone()[0]
         reply_last = db.execute("SELECT coalesce(max(ts),0) FROM reply_attempts WHERE uid=?", (uid,)).fetchone()[0]
+        held, recheck_at = self._visibility_schedule(db, uid)
         return {
             "views": views,
             "attempts": attempts,
             "unresolved": sorted(set(unresolved)),
-            "visibility_hold": self._visibility_hold(db, uid),
+            "visibility_hold": held is not None,
+            "visibility_recheck_at": recheck_at,
             "last_attempt": max(last, reply_last),
             "reply_attempts": reply_attempts,
             "reply_analyses": reply_analyses,
@@ -1259,17 +1265,65 @@ class StateStore:
                 "SELECT min(next_at) FROM comment_checks WHERE uid=? AND next_at>0 AND posted>?",
                 (uid, now - 86400),
             ).fetchone()
-            return float(row[0]) if row and row[0] else 0.0
+            _, recheck_at = self._visibility_schedule(db, uid)
+            return min((t for t in (row[0], recheck_at) if t), default=0.0)
+
+    @staticmethod
+    def _visibility_schedule(db: sqlite3.Connection, uid: str) -> tuple[Optional[str], float]:
+        # 旧版只存保护开始时间，升级后已过冷却期的账号可立即复查。
+        row = db.execute(
+            "SELECT h.value, r.value FROM meta h LEFT JOIN meta r ON r.key=? WHERE h.key=?",
+            ("visibility_retry:" + uid, "visibility_hold:" + uid),
+        ).fetchone()
+        if not row:
+            return None, 0.0
+        return row[0], float(row[1]) if row[1] else float(row[0]) + VISIBILITY_FIRST_CHECK
+
+    def due_visibility_recheck(self, uid: str, now: float) -> Optional[tuple[str, List[Dict[str, Any]]]]:
+        """只复查触发保护时最近的至多三条异常评论，保留原两次观察记录。"""
+        with self.connect() as db:
+            held, due = self._visibility_schedule(db, uid)
+            if held is None or now < due:
+                return None
+            rows = db.execute(
+                "SELECT bvid,rpid,first_result,result FROM comment_checks "
+                "WHERE uid=? AND next_at=0 AND checked<=? AND posted<=("
+                "SELECT posted FROM comment_checks WHERE uid=? AND checked=? AND next_at=0 LIMIT 1) "
+                "ORDER BY posted DESC LIMIT 3", (uid, float(held), uid, float(held)),
+            )
+            targets = []
+            for row in rows:
+                if row["first_result"] not in ADVERSE_VISIBILITY or row["result"] not in ADVERSE_VISIBILITY:
+                    break
+                targets.append(dict(row))
+            return held, targets
 
     @staticmethod
     def _visibility_hold(db: sqlite3.Connection, uid: str) -> bool:
         return db.execute("SELECT 1 FROM meta WHERE key=?", ("visibility_hold:" + uid,)).fetchone() is not None
 
     def release_visibility_hold(self, uid: str, now: float) -> None:
+        self.finish_visibility_recheck(uid, now, expected_hold=None, passed=True)
+
+    def finish_visibility_recheck(
+        self, uid: str, now: float, *, expected_hold: Optional[str], passed: bool
+    ) -> bool:
+        """复查结果仅适用于同一次保护，防止过期的网络响应解除新保护。"""
         with self.connect(durable=True) as db:
-            removed = db.execute("DELETE FROM meta WHERE key=?", ("visibility_hold:" + uid,))
-            if removed.rowcount:
-                db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("visibility_reset:" + uid, str(now)))
+            db.execute("BEGIN IMMEDIATE")
+            held, due = self._visibility_schedule(db, uid)
+            if held is None or (expected_hold is not None and (held != expected_hold or now < due)):
+                return False
+            if not passed:
+                # 首次失败等一小时，之后每两小时复查。持久化截止时间，重启不重置间隔。
+                db.execute(
+                    "INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=?",
+                    ("visibility_retry:" + uid, str(now + VISIBILITY_FIRST_RETRY), str(now + VISIBILITY_LATER_RETRY)),
+                )
+                return False
+            db.execute("DELETE FROM meta WHERE key IN (?,?)", ("visibility_hold:" + uid, "visibility_retry:" + uid))
+            db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("visibility_reset:" + uid, str(now)))
+            return True
 
     def record_check(self, row: Dict[str, Any], result: Visibility, now: float, threshold: int) -> bool:
         """两次观察至少间隔 15 分钟。重复调度、重启、跳过或不确定结果均不能凑足异常次数。"""
@@ -1292,8 +1346,9 @@ class StateStore:
                 "WHERE a.uid=? AND a.status='sent' AND a.ts>? AND a.ts<=? ORDER BY a.ts DESC LIMIT ?",
                 (uid, float(reset[0]) if reset else 0, row["posted"], threshold),
             ).fetchall()
-            adverse = {Visibility.DIFFERENT.name, Visibility.AUTHOR.name, Visibility.MISSING.name}
-            if len(recent) < threshold or not all(r[2] == 0 and r[0] in adverse and r[1] in adverse for r in recent):
+            if len(recent) < threshold or not all(
+                r[2] == 0 and r[0] in ADVERSE_VISIBILITY and r[1] in ADVERSE_VISIBILITY for r in recent
+            ):
                 return False
             db.execute("INSERT INTO meta VALUES (?,?)", ("visibility_hold:" + uid, str(now)))
             return True

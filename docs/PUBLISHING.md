@@ -7,21 +7,21 @@
 - 公开仓库：`https://github.com/namchengwuqiu/bilibili_autopilot`。如果采用其他地址，请同步修改清单、README 和市场登记文案。
 - 作者：sakura桜花（`namchengwuqiu`）。
 - 插件 ID：`local.bilibili-autopilot`，保持不变。修改 ID 会改变配置、账号数据目录及 WebUI 路由。
-- 首个市场准备版本为 `0.6.0`，当前版本为 `0.9.1`。配置格式版本 `plugin.config_version=0.3.0` 与发行版本用途不同，无需随每次发版修改。
+- 首个市场准备版本为 `0.6.0`，当前版本为 `0.9.2`。配置格式版本 `plugin.config_version=0.3.0` 与发行版本用途不同，无需随每次发版修改。
 
 ## 首次发布
 
 1. 在公开仓库默认分支的根目录提交源码和资源，确保 `_manifest.json`、`plugin.py`、`README.md`、`LICENSE` 都位于根目录。
-2. 运行 `python scripts/validate_release.py --tag v0.9.1`。在安装 `requirements.txt` 所列依赖后，运行 `python scripts/run_tests.py`。
+2. 运行 `python scripts/validate_release.py --tag v0.9.2`。在安装 `requirements.txt` 所列依赖后，运行 `python scripts/run_tests.py`。
 3. 确认源码仓库不包含 `config.toml`、`config_back/`、登录凭据、二维码、数据库及运行数据。默认示例仅使用 `config.example.toml`。
-4. 创建并推送 `v0.9.1` Tag，GitHub Actions 将执行发布检查和模拟测试，随后创建正式 GitHub Release，并附加插件 ZIP 与 SHA256 文件。
+4. 创建并推送 `v0.9.2` Tag，GitHub Actions 将执行发布检查和模拟测试，随后创建正式 GitHub Release，并附加插件 ZIP 与 SHA256 文件。
 5. 确认 Release 已公开发布，随后按 [市场登记文案](MARKETPLACE_SUBMISSION.md) 在插件中心创建新增插件 Issue。
 6. 等待市场验证、同步及审核收录。只有仓库代码或 Tag 不满足首次登记要求，草稿 Release 也不满足要求。
 
 手动生成用于检查的发布附件：
 
 ```sh
-python scripts/validate_release.py --tag v0.9.1 \
+python scripts/validate_release.py --tag v0.9.2 \
   --archive dist/bilibili-autopilot.zip --notes dist/release-notes.md
 ```
 
@@ -188,3 +188,11 @@ Docker 中运行 293 项隔离测试，291 项通过、2 项按环境条件跳�
 检查管理页显示的账号、运行状态、一级评论展示保护与跟进设置。需要保留展示保护时，避免在已运行状态下重复执行 `/bili_auto start`。通过「核对最近评论的公开可见性」只读检查最近一条评论，数据库正忙或检查超时时可稍后重试。
 
 发布前在隔离目录运行 `python scripts/run_tests.py`，覆盖单个 BV 号的精确查询、聊天意图、候选事务回滚、独立调度、数据库锁冲突及多群卡片回读。未安装可选依赖 `curl_cffi` 时，3 项网络异常映射测试会跳过。发布后核对标签提交、ZIP 内容及随附的 SHA256 文件。
+
+## 0.9.2 升级与验证
+
+等待评论、回复和群分享任务结束后再更新，避免宿主重载插件时中断发送。保留现有配置、凭据和最新状态库。配置格式仍为 `0.3.0`，无需重新登录。
+
+已处于展示保护的账号会沿用原触发时间。若已满 30 分钟，插件运行且启用发布和跟踪时，下次调度即可复查。通过后可能按原配置发表评论并触发群分享。需要暂缓发布时，请在升级前手动暂停。
+
+检查管理页顶部的保护状态和复查时间。隔离测试覆盖旧版保护、首次复查、连续失败、重启、暂停、账号隔离和未知发送结果。发布后核对标签提交、ZIP 内容及 SHA256 文件。
