@@ -306,7 +306,7 @@ class CommentSection(PluginConfigBase):
     visibility_pause_after: int = Field(
         default=3, ge=0, le=10, description="连续多条评论两次出现明确展示差异时暂缓一级评论",
         json_schema_extra={"label": "连续展示异常暂缓阈值",
-                           "hint": "默认 3 条。0 只记录。查询异常、超出首页和评论区关闭不计入。保护 30 分钟后自动复查，未通过则先等 1 小时，此后每 2 小时复查。"},
+                           "hint": "默认 3 条。0 只记录。查询异常、超出首页和评论区关闭不计入。保护 30 分钟后自动复查。满 6 小时仍未恢复时允许试发一条，两次核对通过后恢复。"},
     )
     similarity_threshold: float = Field(
         default=0.88,

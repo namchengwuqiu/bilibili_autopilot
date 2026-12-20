@@ -365,6 +365,22 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("复查", overview["mode"])
         self.client.comment_visibility.assert_not_awaited()
 
+    async def test_overview_shows_ready_and_pending_probe(self):
+        await self.plugin.engine.start()
+        store = self.plugin.engine.store
+        now = datetime(2026, 12, 16, 10, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        self.plugin.engine.clock = lambda: now
+        store.set_meta("visibility_hold:1", str(now - 21600))
+        overview = await self.plugin.autopilot_overview()
+        self.assertIn("待试发一条", overview["state"])
+        self.assertIn("试发一条", overview["mode"])
+        store.reserve("1", ITEM.bvid, "试发", now, 0, 3, 0, .88, allow_probe=True)
+        store.finish("1", ITEM.bvid, "sent", "123", track=True)
+        overview = await self.plugin.autopilot_overview()
+        self.assertIn("试发待核对", overview["state"])
+        self.assertEqual(overview["next_check"], "12-16 10:10 核对试发评论")
+        self.client.publish.assert_not_awaited()
+
     async def test_unresolved_post_displays_send_hold_without_pausing_browsing(self):
         await self.plugin.engine.start()
         store = self.plugin.engine.store

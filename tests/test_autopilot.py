@@ -118,6 +118,81 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                            (uid, f"BV{i:010d}", str(9000+i), checked-2400, 0, checked, "DIFFERENT", "DIFFERENT"))
         self.store.set_meta("visibility_hold:" + uid, str(held))
 
+    async def test_probe_at_six_hours_then_two_checks_before_release(self):
+        await self.engine.start()
+        uid = self.client.uid
+        held = self.now - 6 * 3600 + 15
+        self.seed_visibility_hold(held)
+        self.store.set_meta("visibility_retry:" + uid, str(self.now + 1800))
+        self.assertEqual(await self.engine.next_check_delay(), 15)
+        self.assertEqual(self.store.reserve(uid, ITEM.bvid, "早了", self.now, 0, 12, 0, .88,
+                                           allow_probe=True), "visibility_hold")
+        self.now += 15
+        self.cfg.comment.track_visibility = False
+        self.assertTrue(self.engine.publication_hold(self.store.stats(uid, 0)))
+        self.cfg.comment.track_visibility = True
+        self.assertIn("试发一条", await self.engine.status())
+        self.assertEqual(self.store.reserve(uid, ITEM.bvid, "超限", self.now, 0, 0, 0, .88,
+                                           allow_probe=True), "daily_limit")
+        await self.engine.round()
+        self.client.publish.assert_awaited_once()
+        await self.engine.initialize()
+        self.assertEqual(self.store.next_check_time(uid, self.now), self.now + 600)
+        self.assertEqual(self.store.reserve(uid, "BV9876543210", "另一条", self.now, 0, 12, 0, .88,
+                                           allow_probe=True), "visibility_hold")
+        self.assertIsNone(self.store.due_visibility_recheck(uid, self.now + 1800))
+        self.assertFalse(self.store.finish_visibility_recheck(uid, self.now + 1800,
+                                                              expected_hold=str(held), passed=True))
+        self.client.comment_visibility.side_effect = [Visibility.LISTED, Visibility.OLDER]
+        self.now += 600
+        await self.engine.check_due_visibility()
+        self.assertTrue(self.store.stats(uid, 0)["visibility_hold"])
+        await self.engine.initialize()
+        self.now += 1800
+        await self.engine.check_due_visibility()
+        self.assertFalse(self.store.stats(uid, 0)["visibility_hold"])
+        self.assertNotIn("visibility_probe:" + uid, self.store.control())
+        self.client.publish.assert_awaited_once()
+
+    async def test_probe_inconclusive_restarts_six_hours_from_second_check(self):
+        await self.engine.start()
+        uid = self.client.uid
+        self.seed_visibility_hold(self.now - 7 * 3600)
+        await self.engine.round()
+        self.client.publish.assert_awaited_once()
+        self.client.comment_visibility.side_effect = [Visibility.UNKNOWN, Visibility.LISTED]
+        self.now += 600
+        await self.engine.check_due_visibility()
+        self.now += 1800
+        await self.engine.check_due_visibility()
+        await self.engine.initialize()
+        self.assertEqual(self.store.stats(uid, 0)["visibility_probe_at"], self.now + 21600)
+        self.assertIsNone(self.store.due_visibility_recheck(uid, self.now + 21000))
+        self.now += 21599
+        self.assertTrue(self.engine.publication_hold(self.store.stats(uid, 0)))
+        self.now += 1
+        self.assertTrue(self.engine.probe_ready(self.store.stats(uid, 0)))
+        self.assertEqual(self.store.reserve(uid, "BV9876543210", "另一条", self.now, 0, 12, 0, .88,
+                                           allow_probe=True), "reserved")
+        self.store.finish(uid, "BV9876543210", "unknown")
+        self.now += 21600
+        self.assertFalse(self.engine.probe_ready(self.store.stats(uid, 0)))
+        self.assertEqual(self.store.reserve(uid, "BV9896543210", "未核对", self.now, 0, 12, 0, .88,
+                                           allow_probe=True), "unresolved")
+
+    async def test_probe_overdue_is_checked_before_another_probe(self):
+        await self.engine.start()
+        uid = self.client.uid
+        self.seed_visibility_hold(self.now - 21600)
+        await self.engine.round()
+        self.client.publish.assert_awaited_once()
+        self.now += 7 * 3600
+        self.assertFalse(self.engine.probe_ready(self.store.stats(uid, 0)))
+        self.assertIsNotNone(self.store.due_check(uid, self.now))
+        self.now += 17 * 3600
+        self.assertTrue(self.engine.probe_ready(self.store.stats(uid, 0)))
+        self.assertIsNone(self.store.due_check(uid, self.now))
+
     async def test_legacy_hold_rechecks_old_comments_without_posting_or_clearing_unknown(self):
         await self.engine.start()
         self.seed_visibility_hold(self.now - 4 * 86400)

@@ -690,10 +690,14 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             state = "已暂停"
         elif held:
             state = "浏览中 · 一级评论暂缓"
+            if self.engine.probe_ready(stats):
+                state = "浏览中 · 待试发一条"
+            elif stats["visibility_probe_check_at"]:
+                state = "浏览中 · 试发待核对"
         return {
             "account": f"{self.client.name}（UID {uid}）" if uid else "尚未登录，可在本页扫码登录",
             "state": state,
-            "mode": (self.engine.publication_hold(stats) or "允许自动评论")
+            "mode": (self.engine.publication_status(stats) or "允许自动评论")
             if cfg.comment.publish_enabled else "仅预览评论",
             "visibility": visibility,
             "candidate_pool": f"{candidate_count} / {cfg.browse.backlog_max_items}；可发送时独立选片，可选择不评论；候选不保证发送",

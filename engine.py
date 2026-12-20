@@ -50,7 +50,7 @@ from .models import (
     reply_prompt,
     support_prompt,
 )
-from .state import StateStore
+from .state import StateStore, VISIBLE_RESULTS
 
 
 CANDIDATE_REFILL_THRESHOLD = 6
@@ -171,7 +171,7 @@ class Autopilot:
         if stats["unresolved"]:
             return "已恢复浏览；" + self.publication_hold(stats)
         if stats["visibility_hold"] and not released_hold:
-            return "已恢复浏览；" + self.publication_hold(stats) + "（再次执行 start 可解除一级评论暂缓）"
+            return "已恢复浏览；" + self.publication_status(stats) + "（再次执行 start 可解除一级评论暂缓）"
         if cfg.browse.autonomous_enabled:
             return "已进入自主模式，由麦麦决定这次刷不刷 B 站；" + (
                 "有合适内容时允许发表评论" if cfg.comment.publish_enabled else "评论仅预览，不会发布"
@@ -265,6 +265,9 @@ class Autopilot:
         if cfg.comment.publish_enabled and self.client.uid:
             stats = await asyncio.to_thread(self.store.stats, self.client.uid,
                                            local_day_start(now, cfg.browse.timezone))
+            # 试发只在活动时段唤醒，不改变旧评论只读复查的时间。
+            if cfg.comment.track_visibility and not stats["unresolved"] and stats["visibility_probe_at"] > now:
+                delay = min(delay, max(1, stats["visibility_probe_at"] - now))
             pool = await asyncio.to_thread(self.store.candidates, self.client.uid,
                                           lambda item: not self.filter_item(item, cfg), now,
                                           cfg.browse.backlog_max_items, ready_only=False)
@@ -363,7 +366,7 @@ class Autopilot:
                 if not current():
                     return False
                 result = await self._read_visibility(target, uid)
-                if result not in (Visibility.LISTED, Visibility.OLDER):
+                if result.name not in VISIBLE_RESULTS:
                     passed = False
                     break
             if not current():
@@ -781,22 +784,39 @@ class Autopilot:
                 raise error
         return f"{item.bvid} 跳过：{reason}"
 
+    def probe_ready(self, stats: Dict[str, Any]) -> bool:
+        return bool(stats.get("visibility_hold") and not stats["unresolved"]
+                    and self._can_track_visibility() and self.clock() >= stats["visibility_probe_at"])
+
+    def publication_status(self, stats: Dict[str, Any]) -> str:
+        if self.probe_ready(stats):
+            return "保护满 6 小时，允许试发一条，等待合适内容和发送时机"
+        return self.publication_hold(stats)
+
     def visibility_recheck_status(self, stats: Dict[str, Any]) -> str:
         cfg = self.get_config()
         if self.paused:
             return "恢复运行后复查"
         if not self._can_track_visibility():
             return "自动复查已关闭"
+        if self.probe_ready(stats):
+            return "等待符合条件的试发机会"
         due = stats["visibility_recheck_at"]
+        action = "复查展示"
+        if stats["visibility_probe_check_at"]:
+            due, action = stats["visibility_probe_check_at"], "核对试发评论"
+        elif not due or stats["visibility_probe_at"] <= due:
+            due, action = stats["visibility_probe_at"], "可试发一条"
         if due <= self.clock():
-            return "已到展示复查时间"
+            return "等待核对发送结果" if stats["unresolved"] else "已到展示复查时间"
         when = datetime.fromtimestamp(due, ZoneInfo(cfg.browse.timezone)).strftime("%m-%d %H:%M")
-        return f"{when} 复查展示"
+        return f"{when} {action}"
 
     def publication_hold(self, stats: Dict[str, Any]) -> str:
         if not stats["unresolved"]:
-            if stats.get("visibility_hold"):
-                return "连续多条评论展示异常，仅暂缓一级评论。" + self.visibility_recheck_status(stats)
+            if stats.get("visibility_hold") and not self.probe_ready(stats):
+                reason = "已试发一条" if stats["visibility_probe_check_at"] else "评论展示异常"
+                return reason + "，仅暂缓一级评论。" + self.visibility_recheck_status(stats)
             return ""
         return (
             "发送结果待核对：" + "、".join(stats["unresolved"])
@@ -1195,6 +1215,7 @@ class Autopilot:
             current.comment.per_day,
             current.comment.min_interval_seconds,
             current.comment.similarity_threshold,
+            allow_probe=current.comment.track_visibility,
         )
         if reserved != "reserved":
             fields = json.loads(detail)
@@ -1497,7 +1518,7 @@ class Autopilot:
             f"；发送尝试：{stats['attempts']}/{cfg.comment.per_day}"
             f"\n跟进回复：{'开启' if cfg.replies.enabled else '关闭'}；今日发送尝试：{stats['reply_attempts']}/{cfg.replies.per_day}"
             f"；今日分析：{stats['reply_analyses']}/{cfg.replies.analyses_per_day}"
-            f"\n评论发送状态：{self.publication_hold(stats) or self.comment_cooldown(stats, cfg) or '已满足发送间隔'}"
+            f"\n评论发送状态：{self.publication_status(stats) or self.comment_cooldown(stats, cfg) or '已满足发送间隔'}"
             f"\n评论候选：{await self.candidate_pool_status()}"
             f"\n待核对：{', '.join(stats['unresolved']) or '无'}\n暂停原因：{self.pause_reason or '无'}"
             f"{autonomy}\n{recovery}\n今日模型调用：{usage['calls']}；累计 {usage['elapsed_seconds']} 秒"
