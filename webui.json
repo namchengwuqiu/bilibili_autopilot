@@ -29,7 +29,8 @@
                 "decisions",
                 "replies",
                 "reply_attempts",
-                "shares"
+                "shares",
+                "live_watches"
               ]
             },
             "search": {
@@ -255,12 +256,30 @@
                 "field": "daily_model_usage"
               },
               "columns": [
-                {"field": "day", "label": "日期"},
-                {"field": "calls", "label": "调用次数"},
-                {"field": "reported_calls", "label": "有 Token 用量的调用"},
-                {"field": "prompt_tokens", "label": "输入 Token"},
-                {"field": "completion_tokens", "label": "输出 Token"},
-                {"field": "total_tokens", "label": "总 Token"}
+                {
+                  "field": "day",
+                  "label": "日期"
+                },
+                {
+                  "field": "calls",
+                  "label": "调用次数"
+                },
+                {
+                  "field": "reported_calls",
+                  "label": "有 Token 用量的调用"
+                },
+                {
+                  "field": "prompt_tokens",
+                  "label": "输入 Token"
+                },
+                {
+                  "field": "completion_tokens",
+                  "label": "输出 Token"
+                },
+                {
+                  "field": "total_tokens",
+                  "label": "总 Token"
+                }
               ]
             }
           ]
@@ -291,6 +310,14 @@
                 },
                 {
                   "type": "text",
+                  "label": "当前围观",
+                  "value": {
+                    "source": "overview",
+                    "field": "live"
+                  }
+                },
+                {
+                  "type": "text",
                   "label": "评论发送间隔",
                   "value": {
                     "source": "overview",
@@ -300,12 +327,18 @@
                 {
                   "type": "text",
                   "label": "最近自动核对",
-                  "value": {"source": "overview", "field": "visibility"}
+                  "value": {
+                    "source": "overview",
+                    "field": "visibility"
+                  }
                 },
                 {
                   "type": "text",
                   "label": "评论候选池",
-                  "value": {"source": "overview", "field": "candidate_pool"}
+                  "value": {
+                    "source": "overview",
+                    "field": "candidate_pool"
+                  }
                 },
                 {
                   "type": "text",
@@ -638,6 +671,10 @@
                     {
                       "label": "评论后群分享记录",
                       "value": "shares"
+                    },
+                    {
+                      "label": "直播围观记录",
+                      "value": "live_watches"
                     }
                   ]
                 },

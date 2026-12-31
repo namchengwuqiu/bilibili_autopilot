@@ -39,12 +39,14 @@ STATUS_LABELS = {
 }
 
 
-def latest_user_message(items: Any) -> Tuple[str, str]:
-    """只识别宿主包裹的真实用户消息，不从正文、工具结果或系统提醒提取消息 ID。"""
-    key = ""
-    question = ""
+def iter_user_messages(items: Any):
+    """按顺序产出宿主包裹的真实用户消息的 (msg_id, 正文)。
+
+    跳过机器人自己的消息与无编号的包裹；主动任务占位以 ("", "") 产出，
+    供调用方重置已积累的状态。
+    """
     if not isinstance(items, list):
-        return key, question
+        return
     for item in items:
         if not isinstance(item, dict) or item.get("item_type") != "UserMessageItem":
             continue
@@ -58,16 +60,26 @@ def latest_user_message(items: Any) -> Tuple[str, str]:
             if not isinstance(text, str):
                 continue
             if text.startswith("<plugin_proactive_task "):
-                key = ""  # 主动任务不能复用上一条用户问题的查询结果。
-                question = ""
+                yield "", ""
                 continue
-            header = re.match(r'\A<message\s+([^>\n]*)>\n', text)
+            header = _MESSAGE_HEADER_RE.match(text)
             if header is None or 'is_self_message="true"' in header[1]:
                 continue
-            match = re.search(r'\bmsg_id="([^"]+)"', header[1])
+            match = _MSG_ID_RE.search(header[1])
             if match:
-                key = unescape(match[1])
-                question = text[header.end():]
+                yield unescape(match[1]), text[header.end():]
+
+
+def latest_user_message(items: Any) -> Tuple[str, str]:
+    """只识别宿主包裹的真实用户消息，不从正文、工具结果或系统提醒提取消息 ID。"""
+    key = ""
+    question = ""
+    for message_id, body in iter_user_messages(items):
+        if not message_id:
+            key = ""  # 主动任务不能复用上一条用户问题的查询结果。
+            question = ""
+            continue
+        key, question = message_id, body
     return key, question
 
 
@@ -75,6 +87,8 @@ def latest_message_key(items: Any) -> str:
     return latest_user_message(items)[0]
 
 
+_MESSAGE_HEADER_RE = re.compile(r"\A<message\s+([^>\n]*)>\n", re.S)
+_MSG_ID_RE = re.compile(r'\bmsg_id="([^"]+)"')
 _BILI_DOMAIN_RE = re.compile(r"b\s*站|哔哩哔哩|bilibili", re.I)
 _BV_TOKEN_RE = re.compile(r"(?<![a-zA-Z0-9])[Bb][Vv][0-9A-Za-z]*")
 

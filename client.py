@@ -10,14 +10,16 @@ from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Tup
 from urllib.parse import urlsplit
 
 import asyncio
+import base64
 import json
 import os
 import platform
 import re
+import shutil
 import tempfile
 import time
 
-from bilibili_api import Credential, bvid2aid, comment, homepage, session, user, video
+from bilibili_api import Credential, aid2bvid, bvid2aid, comment, homepage, live, session, user, video
 from bilibili_api.clients.HTTPXClient import HTTPXClient
 from bilibili_api.exceptions import NetworkException, ResponseCodeException
 from bilibili_api.utils.network import Api
@@ -25,6 +27,8 @@ from bilibili_api.utils.network import Api
 import httpx
 import qrcode
 
+from . import locate
+from .locate import SceneRef
 from .models import Evidence, IncomingReply, VideoItem, Visibility, normalized, recommendations, subtitle_time_label
 from .transport import api_transport
 
@@ -199,6 +203,33 @@ def make_qr(url: str) -> bytes:
     buffer = BytesIO()
     qrcode.make(url).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+async def live_frame(url: str, timeout: float = 15.0) -> bytes:
+    """用 ffmpeg 从直播流抓取一帧 JPEG；地址域名必须先通过校验。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise VideoReadError("本机未安装 ffmpeg，无法截取直播画面", False)
+    process = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-rw_timeout", "8000000",
+        "-headers", "Referer: https://live.bilibili.com/\r\nUser-Agent: Mozilla/5.0\r\n",
+        # 滤镜表达式里的逗号必须用单引号保护，否则会被 ffmpeg 当作滤镜链分隔符。
+        "-i", url, "-frames:v", "1", "-vf", f"scale='min({locate.FRAME_WIDTH},iw)':-2", "-q:v", "4",
+        "-f", "mjpeg", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.communicate()
+        raise VideoReadError("直播截图超时", True) from None
+    if process.returncode != 0 or not stdout:
+        lines = [line for line in stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+        detail = lines[-1][:120] if lines else f"退出码 {process.returncode}"
+        raise VideoReadError(f"直播截图失败：{detail}", True)
+    return stdout
 
 
 def subtitle_url(raw: str) -> str:
@@ -455,6 +486,183 @@ class BiliClient:
             if code in {401, 403, 412, 429}:
                 raise PlatformError(f"{stage}（HTTP）", code) from None
             raise VideoReadError(f"{stage}失败（HTTP {code}）", code >= 500 or code == 408) from None
+
+    async def resolve_target(self, target: str) -> SceneRef:
+        """解析目标；b23.tv 短码按重定向结果展开，最多两层。"""
+        ref = locate.parse_target(target)
+        for _ in range(2):
+            if ref.kind != "short":
+                return ref
+            response = await self.public_http.get(ref.raw, follow_redirects=True)
+            ref = locate.parse_target(str(response.url))
+        raise ValueError("短链展开后仍不是可识别的 B 站页面")
+
+    def _require_login(self, purpose: str) -> Credential:
+        if self.credential is None:
+            raise LoginRequired(f"{purpose}需要先登录 B 站账号")
+        return self.credential
+
+    async def _download_image(self, url: str, cap: int = 3 * 1024 * 1024) -> bytes:
+        chunks = bytearray()
+        # 封面与截图使用不含账号 Cookie 的会话；限制响应大小，不跟随重定向。
+        async with self.public_http.stream("GET", url, headers={"Referer": "https://www.bilibili.com/"}) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > cap:
+                    raise VideoReadError("封面或截图文件超过 3 MiB", False)
+        return bytes(chunks)
+
+    async def _dynamics(self, uid: str, limit: int) -> List[Dict[str, Any]]:
+        credential = self._require_login("读取动态")
+        payload = await self._read_stage(
+            "读取动态列表", user.User(uid, credential=credential).get_dynamics_new()
+        )
+        return locate.parse_dynamics(payload.get("items"), limit, 240)
+
+    async def video_snapshot(self, ref: SceneRef, max_chars: int = 1200) -> Dict[str, Any]:
+        """视频快照：信息、数据、封面与 AI 摘要（缺失时注明并退回简介）。"""
+        credential = self._require_login("读取视频")
+        bvid = ref.bvid or aid2bvid(ref.aid)
+        resource = video.Video(bvid=bvid, credential=credential)
+        info = await self._read_stage("读取视频信息", resource.get_info())
+        if ref.bvid and info["bvid"] != ref.bvid:
+            raise ValueError("视频 ID 校验失败")
+        if ref.aid and int(info["aid"]) != ref.aid:
+            raise ValueError("视频 ID 校验失败")
+        stat = info.get("stat") if isinstance(info.get("stat"), dict) else {}
+        duration = int(info.get("duration") or 0)
+        fields = {
+            "bvid": str(info.get("bvid") or bvid),
+            "title": str(info.get("title") or "")[:300],
+            "desc": str(info.get("desc") or "")[:3000],
+            "tname": str(info.get("tname") or "")[:60],
+            "duration_label": f"{duration // 60}分{duration % 60}秒" if duration else "未知",
+            "owner": {"mid": str(int(info["owner"]["mid"])), "name": str(info["owner"].get("name") or "")[:100]},
+            "cover": locate.https_media_url(str(info.get("pic") or "")),
+        }
+        summary, summary_note = "", ""
+        cid = int(info.get("cid") or 0)
+        if cid > 0:
+            try:
+                payload = await self._read_stage("读取 AI 摘要", resource.get_ai_conclusion(cid=cid))
+                text = ((payload.get("model_result") or {}).get("summary") or "")
+                if isinstance(text, str) and text.strip():
+                    summary = text.strip()[:max_chars]
+                else:
+                    summary_note = "AI 摘要为空，仅使用简介。"
+            except PlatformError as exc:
+                summary_note = f"AI 摘要未取得（{exc}）。"
+            except VideoReadError as exc:
+                summary_note = f"AI 摘要未取得（{exc}）。"
+        stats = {key: stat.get(key, "未知") for key in ("view", "like", "reply", "danmaku")}
+        text = locate.video_text(fields, summary, summary_note, stats)
+        images = []
+        if fields["cover"] is not None:
+            try:
+                data = await self._download_image(fields["cover"])
+                images.append({
+                    "data": base64.b64encode(data).decode(),
+                    "mime_type": "image/jpeg",
+                    "name": f"封面-{fields['bvid']}",
+                    "description": f"视频封面：{fields['title']}",
+                })
+            except (httpx.HTTPError, VideoReadError) as exc:
+                text += f"\n封面下载失败：{type(exc).__name__}"
+        else:
+            text += "\n封面地址不在允许的媒资域名内，未下载。"
+        return {"kind": "video", "text": text, "images": images}
+
+    async def live_room_brief(self, ref: SceneRef) -> Dict[str, Any]:
+        """围观判断用的房间简报，只读一次房间信息。"""
+        credential = self._require_login("读取直播间")
+        room_client = live.LiveRoom(ref.room_id, credential=credential)
+        return locate.room_summary(await self._read_stage("读取直播间信息", room_client.get_room_info()))
+
+    async def live_snapshot(self, ref: SceneRef, dynamics_limit: int = 6) -> Dict[str, Any]:
+        """直播间快照：房间信息、实时截图与主播动态；只读，不连接弹幕、不发送弹幕。"""
+        credential = self._require_login("读取直播间")
+        room_client = live.LiveRoom(ref.room_id, credential=credential)
+        room = locate.room_summary(await self._read_stage("读取直播间信息", room_client.get_room_info()))
+        images: List[Dict[str, Any]] = []
+        if room["live_status"] == 1:
+            frame_note = "现场画面：未能取得。"
+            try:
+                play = await self._read_stage(
+                    "读取直播流地址",
+                    room_client.get_room_play_info_v2(
+                        live_protocol=live.LiveProtocol.DEFAULT, live_format=live.LiveFormat.DEFAULT,
+                        live_codec=live.LiveCodec.DEFAULT,
+                    ),
+                )
+                stream_urls = locate.play_stream_urls(play)
+                if not stream_urls:
+                    hosts = locate.stream_hosts(play)
+                    frame_note = "现场画面：未取得可截图的直播流"
+                    if hosts:
+                        frame_note += f"（候选域名 {'、'.join(hosts[:3])} 不在允许列表）"
+                        if self.logger is not None:
+                            self.logger.info("B站直播流域名未命中允许列表：%s", "、".join(hosts))
+                    frame_note += "，未附截图。"
+                else:
+                    frame = await asyncio.wait_for(live_frame(stream_urls[0]), timeout=18)
+                    images.append({
+                        "data": base64.b64encode(frame).decode(),
+                        "mime_type": "image/jpeg",
+                        "name": f"直播截图-{room['room_id']}",
+                        "description": f"直播间 {room['room_id']} 实时画面",
+                    })
+                    frame_note = "现场画面：已附实时截图。"
+            except VideoReadError as exc:
+                frame_note = f"现场画面：{exc}"
+        else:
+            frame_note = "当前未开播，未附直播画面。"
+            if room["keyframe"] is not None:
+                try:
+                    data = await self._download_image(room["keyframe"])
+                    images.append({
+                        "data": base64.b64encode(data).decode(),
+                        "mime_type": "image/jpeg",
+                        "name": f"直播画面帧-{room['room_id']}",
+                        "description": "未开播时最近一次直播的画面帧",
+                    })
+                    frame_note += "已附最近一次直播的画面帧。"
+                except (httpx.HTTPError, VideoReadError):
+                    frame_note += "画面帧下载失败。"
+        dynamics = await self._dynamics(room["uid"], dynamics_limit)
+        text = locate.live_text(
+            room, frame_note, locate.format_dynamics(dynamics, f"主播 {room['uname'] or room['uid']}")
+        )
+        return {
+            "kind": "live", "text": text, "images": images,
+            "live_status": room["live_status"], "title": room["title"], "dynamics": dynamics,
+        }
+
+    async def space_snapshot(self, ref: SceneRef, dynamics_limit: int = 6) -> Dict[str, Any]:
+        """用户主页快照：基础信息、粉丝数与最近动态。"""
+        credential = self._require_login("读取用户主页")
+        profile = user.User(ref.uid, credential=credential)
+        info = await self._read_stage("读取用户信息", profile.get_user_info())
+        relation = await self._read_stage("读取粉丝数", profile.get_relation_info())
+        dynamics = await self._dynamics(ref.uid, dynamics_limit)
+        text = locate.space_text(
+            info, str(relation.get("follower", "未知")), locate.format_dynamics(dynamics, f"用户 {info.get('name', ref.uid)}")
+        )
+        avatar = locate.https_media_url(str(info.get("face") or ""))
+        images: List[Dict[str, Any]] = []
+        if avatar is not None:
+            try:
+                data = await self._download_image(avatar)
+                images.append({
+                    "data": base64.b64encode(data).decode(),
+                    "mime_type": "image/jpeg",
+                    "name": f"头像-{info.get('mid', ref.uid)}",
+                    "description": f"用户 {info.get('name', ref.uid)} 的头像",
+                })
+            except (httpx.HTTPError, VideoReadError):
+                text += "\n头像下载失败。"
+        return {"kind": "space", "text": text, "images": images}
+
 
     async def understand(self, item: VideoItem, max_chars: int) -> Tuple[VideoItem, Evidence]:
         resource = video.Video(bvid=item.bvid, credential=self.credential)

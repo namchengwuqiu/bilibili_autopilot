@@ -103,6 +103,20 @@ class BrowseDecision:
 
 
 @dataclass(frozen=True)
+class WatchDecision:
+    should_watch: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class WatchExitDecision:
+    should_continue: bool
+    reason: str
+    share: bool = False
+    share_text: str = ""
+
+
+@dataclass(frozen=True)
 class VideoItem:
     bvid: str
     aid: int
@@ -361,6 +375,53 @@ def parse_browse_decision(
         if obj["should_browse"] and not selected and "selected_bvids" in obj:
             return BrowseDecision(False, "没有选择合适候选，本轮休息", obj["next_check_minutes"])
     return BrowseDecision(obj["should_browse"], reason.strip(), obj["next_check_minutes"], selected)
+
+
+def parse_watch_decision(raw: str) -> WatchDecision:
+    """校验围观直播间的判断 JSON；字段与格式要求对齐浏览判断。"""
+    text = raw.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)[:-3].strip()
+    obj = json.loads(text)
+    required = {"should_watch", "reason"}
+    if not isinstance(obj, dict) or set(obj) != required:
+        raise ValueError("看直播判断字段不完整")
+    if type(obj["should_watch"]) is not bool:
+        raise ValueError("看直播判断类型无效")
+    reason = obj["reason"]
+    if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 120:
+        raise ValueError("看直播理由必须为 1～120 字")
+    if any(unicodedata.category(c) == "Cc" for c in reason):
+        raise ValueError("看直播理由包含控制字符")
+    return WatchDecision(obj["should_watch"], reason.strip())
+
+
+def parse_watch_exit_decision(raw: str) -> WatchExitDecision:
+    """校验围观中途的综合判断 JSON：是否继续 + 现场是否值得分享（含分享文案草稿）。"""
+    text = raw.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)[:-3].strip()
+    obj = json.loads(text)
+    required = {"should_continue", "reason"}
+    optional = {"share", "share_text"}
+    if not isinstance(obj, dict) or not required <= set(obj) <= required | optional:
+        raise ValueError("继续围观判断字段不完整")
+    if type(obj["should_continue"]) is not bool:
+        raise ValueError("继续围观判断类型无效")
+    reason = obj["reason"]
+    if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 120:
+        raise ValueError("继续围观理由必须为 1～120 字")
+    if any(unicodedata.category(c) == "Cc" for c in reason):
+        raise ValueError("继续围观理由包含控制字符")
+    share = obj.get("share", False)
+    share_text = str(obj.get("share_text", "") or "").strip()
+    if type(share) is not bool:
+        raise ValueError("分享判断类型无效")
+    if share and (not share_text or len(share_text) > 500):
+        raise ValueError("判定分享时必须给出 1～500 字的分享文案")
+    if any(unicodedata.category(c) == "Cc" for c in share_text):
+        raise ValueError("分享文案包含控制字符")
+    return WatchExitDecision(obj["should_continue"], reason.strip(), share, share_text)
 
 
 def browse_prompt(

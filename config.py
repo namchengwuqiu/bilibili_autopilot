@@ -575,6 +575,50 @@ class ShareSection(PluginConfigBase):
         return result
 
 
+class LiveSection(PluginConfigBase):
+    """聊天里出现 B 站直播链接时的围观模式：是否去看、看多久与采样节奏；围观期间暂停刷视频。"""
+
+    __ui_label__ = "看直播模式"
+    __ui_order__ = 6
+    enabled: bool = Field(
+        default=True,
+        description="聊天里出现直播链接时，由麦麦自主决定是否去围观；围观是只读行为",
+        json_schema_extra={
+            "label": "启用看直播模式",
+            "hint": "麦麦自主决定看不看。围观期间只读取现场快照并在聊天里谈论，不发评论、不发弹幕、不刷视频。",
+        },
+    )
+    watch_seconds: int = Field(
+        default=300, ge=60, le=300, description="单次围观时长上限（秒），到点自动回到正常状态",
+        json_schema_extra={
+            "label": "围观时长上限（秒）",
+            "hint": "默认 300 秒＝5 分钟，最多 300。到点自动结束围观并恢复刷视频。",
+        },
+    )
+    sample_seconds: int = Field(
+        default=60, ge=30, le=180, description="围观期间读取现场快照的间隔（秒），实际间隔带随机浮动",
+        json_schema_extra={
+            "label": "现场采样间隔（秒）",
+            "hint": "默认每 60 秒看一眼现场（标题、人气与画面截图），间隔带随机浮动更自然。",
+        },
+    )
+    decision_cooldown_seconds: int = Field(
+        default=1800, ge=300, le=86400, description="一次围观结束后，多久内不再对新的直播链接做围观判断",
+        json_schema_extra={
+            "label": "围观判断冷却（秒）",
+            "hint": "默认 30 分钟。冷却期内收到直播链接只回复文字，不会再次进入围观。",
+        },
+    )
+    send_observation: bool = Field(
+        default=True,
+        description="决定围观后，把第一眼现场观察发到链接所在的聊天",
+        json_schema_extra={
+            "label": "发送第一眼观察",
+            "hint": "仅围观开始时发送一条简短现场观察；之后的采样只更新内部记忆，由聊天中自然回应。",
+        },
+    )
+
+
 class AutopilotConfig(PluginConfigBase):
     plugin: PluginSection = Field(default_factory=PluginSection)
     browse: BrowseSection = Field(default_factory=BrowseSection)
@@ -582,3 +626,4 @@ class AutopilotConfig(PluginConfigBase):
     model: ModelSection = Field(default_factory=ModelSection)
     replies: ReplySection = Field(default_factory=ReplySection)
     share: ShareSection = Field(default_factory=ShareSection)
+    live: LiveSection = Field(default_factory=LiveSection)

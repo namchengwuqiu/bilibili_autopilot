@@ -1,7 +1,7 @@
 """麦麦 SDK v2 入口。定时任务和手动预览共用串行引擎。"""
 
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
 
 import asyncio
 import base64
@@ -17,9 +17,10 @@ from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.types import HookMode, HookOrder
 
 from .activity import HistoryHandoff, activity_query, query_activity, reply_message_key
-from .client import BiliClient, LoginRequired, PlatformError, visibility_request_timeout
+from .client import BiliClient, LoginRequired, PlatformError, VideoReadError, visibility_request_timeout
 from .config import AutopilotConfig
 from .engine import Autopilot, ReadWaiting, generate_decision
+from .livewatch import LiveWatcher, decision_prompt, exit_decision_prompt, target_for_token
 from .miniapp import BILI_ARK_COMMAND, build_bili_ark_request, parse_bili_ark_response, validate_bili_ark
 from .models import (
     DecisionValidationError,
@@ -31,13 +32,15 @@ from .models import (
     local_day_start,
     parse_share_text,
     parse_support,
+    parse_watch_decision,
+    parse_watch_exit_decision,
     polish_prompt,
     share_prompt,
     support_prompt,
 )
 from .sharing import VideoSharer
 from .state import StateStore
-from .webui import local_time, record_row, share_outcome
+from .webui import live_watch_row, local_time, record_row, share_outcome
 
 
 COMMAND_PATTERN = r"^/bili_auto(?:\s+(?P<action>login|preview|replies|start|pause|status|history|logout|ack)(?:\s+(?P<bvid>BV[0-9A-Za-z]{10}))?)?\s*$"
@@ -83,6 +86,7 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         self.client: Optional[BiliClient] = None
         self.engine: Optional[Autopilot] = None
         self.sharer: Optional[VideoSharer] = None
+        self._live_watcher: Optional[LiveWatcher] = None
         self._share_targets = "未配置群号，不分享"
         self._scheduler: Optional[asyncio.Task] = None
         self._job: Optional[asyncio.Task] = None
@@ -138,11 +142,22 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             await self.client.load()
         except Exception as exc:
             await self.engine.pause(f"本插件凭据读取失败：{type(exc).__name__}，请重新登录")
+        self._live_watcher = LiveWatcher(
+            lambda: self.config, self.engine.clock, self.ctx.logger,
+            resolve=self.client.resolve_target, snapshot=self.client.live_snapshot,
+            announce=self._announce_live, wake=self._wake.set,
+            decide_continue=self._decide_live_continue,
+            record=self._record_live_event,
+            share_live=self._share_live,
+        )
         self._scheduler = asyncio.create_task(self._schedule())
         self.ctx.logger.info("B站自主浏览插件已加载；publish_enabled=%s", self.config.comment.publish_enabled)
 
     async def on_unload(self) -> None:
         self._history_handoff.turns.clear()
+        if self._live_watcher is not None:
+            await self._live_watcher.stop("插件卸载")
+            self._live_watcher = None
         # 保留用户的启停选择；取消发布中的任务会留下 pending，重启后要求核对。
         for task in (self._scheduler, self._job):
             if task is not None:
@@ -166,6 +181,8 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             self._history_handoff.turns.clear()
             if not self.engine.paused or self.engine.pause_kind in {"initial", "login", "disabled"}:
                 await self.engine.pause("已在配置中禁用", kind="disabled")
+        if self._live_watcher is not None and not self.config.live.enabled:
+            await self._live_watcher.stop("配置已关闭看直播模式")
         self._wake.set()
 
     @HookHandler("maisaka.planner.before_request", mode=HookMode.BLOCKING)
@@ -175,7 +192,28 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             self._history_handoff.observe(session, kwargs.get("items"))
             turn = self._history_handoff.turns.get(session)
             self.ctx.logger.debug("B站历史交接：规划绑定 session=%s anchor=%s", session, turn.anchor if turn else "无")
+            if (
+                self._live_watcher is not None
+                and self.config.live.enabled
+                and self.client is not None
+                and self.client.uid
+            ):
+                for token, body in self._live_watcher.detect(kwargs.get("items")):
+                    self._track_store_task(asyncio.create_task(self._consider_live_watch(session, token, body)))
         return {"action": "continue"}
+
+    @HookHandler("maisaka.replyer.before_request", mode=HookMode.BLOCKING, order=HookOrder.EARLY)
+    async def inject_live_facts(self, **kwargs: Any) -> Dict[str, Any]:
+        if not self.config.plugin.enabled or not self.config.live.enabled or self._live_watcher is None:
+            return {"action": "continue"}
+        prompt = self._live_watcher.reply_prompt(str(kwargs.get("session_id") or ""))
+        if not prompt:
+            return {"action": "continue"}
+        extra = str(kwargs.get("extra_prompt") or "")
+        if prompt not in extra:
+            kwargs["extra_prompt"] = extra + prompt
+            self.ctx.logger.info("B站围观现场事实已交给回复模型（session=%s）", kwargs.get("session_id"))
+        return {"action": "continue", "modified_kwargs": kwargs}
 
     @HookHandler("maisaka.replyer.before_request", mode=HookMode.BLOCKING, order=HookOrder.LATE)
     async def inject_history_facts(self, **kwargs: Any) -> Dict[str, Any]:
@@ -261,13 +299,179 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                              session or "无", token is not None, len(result["records"]))
         return {"success": True, "content": json.dumps(result, ensure_ascii=False)}
 
+    @Tool(
+        "bilibili_locate",
+        brief_description="定位 B 站视频、直播间或用户主页，生成只读现场快照（可附实时画面）",
+        detailed_description=(
+            "当聊天里出现 B 站链接（视频、live.bilibili.com 直播间、space.bilibili.com 主页、b23.tv 短链）、"
+            "裸 BV 号、纯数字直播间号，或有人让你看看某个直播间现在在播什么、某个 UP 主最近发了什么动态、"
+            "某个视频讲了什么时，用本工具现场看一眼再回答。"
+            "直播间快照包含标题、主播、人气、实时画面截图与主播最近动态；"
+            "视频快照包含标题、简介、AI 摘要与封面；主页快照包含签名、粉丝数与最近动态。"
+            "纯数字输入按直播间号处理；uid:数字 查看用户主页。"
+            "这是只读工具，不会发评论、不会发弹幕，也不会触发后台自主浏览。"
+        ),
+        parameters={
+            "target": {"type": "string", "description": "B 站链接、BV 号、直播间号（纯数字）或 uid:数字", "min_length": 1},
+        },
+    )
+    async def tool_locate(self, target: str = "", **kwargs: Any) -> Dict[str, Any]:
+        if not self.config.plugin.enabled:
+            return {"success": False, "content": "B站自主浏览插件已禁用，无法读取现场快照。"}
+        if self.client is None:
+            return {"success": False, "content": "B站插件尚未初始化。"}
+        target = str(target or "").strip()
+        if not target:
+            return {"success": False, "content": "请提供 B 站链接、BV 号、直播间号或 uid:数字。"}
+        try:
+            ref = await asyncio.wait_for(self.client.resolve_target(target), timeout=30)
+            if ref.kind == "video":
+                snapshot = await asyncio.wait_for(self.client.video_snapshot(ref), timeout=45)
+            elif ref.kind == "live":
+                snapshot = await asyncio.wait_for(self.client.live_snapshot(ref), timeout=45)
+            else:
+                snapshot = await asyncio.wait_for(self.client.space_snapshot(ref), timeout=45)
+        except LoginRequired as exc:
+            return {"success": False, "content": f"{exc}；可在 WebUI「插件扩展 → B站自主浏览管理」扫码登录。"}
+        except PlatformError as exc:
+            self.ctx.logger.warning("B站快照被平台拒绝：%s", type(exc).__name__)
+            return {"success": False, "content": f"读取失败：{exc}。"}
+        except VideoReadError as exc:
+            self.ctx.logger.warning("B站快照读取失败：%s", type(exc).__name__)
+            return {"success": False, "content": f"读取失败：{exc}。"}
+        except ValueError as exc:
+            return {"success": False, "content": str(exc)}
+        except asyncio.TimeoutError:
+            return {"success": False, "content": "读取超时，稍后再试。"}
+        self.ctx.logger.info("B站快照完成 kind=%s images=%s", snapshot["kind"], len(snapshot["images"]))
+        return {
+            "success": True,
+            "content": snapshot["text"],
+            "content_items": [
+                {"content_type": "image", **image} for image in snapshot["images"]
+            ],
+        }
+
+
     async def _persona(self) -> str:
         profile = await self.ctx.config.get("personality", {})
         if not isinstance(profile, dict):
             raise ValueError("无法读取麦麦人设配置")
         return "\n".join(str(profile.get(key, "")) for key in ("personality", "reply_style"))
 
-    FAST_STAGES = frozenset({"browse_decision", "candidate", "select_candidate", "evidence_review"})
+    FAST_STAGES = frozenset({
+        "browse_decision", "candidate", "select_candidate", "evidence_review", "live_decision", "live_exit",
+    })
+
+    async def _consider_live_watch(self, session: str, token: str, body: str) -> None:
+        """对聊天里出现的直播链接做只读解析与自主判断；决定是否进入围观。"""
+        watcher = self._live_watcher
+        if watcher is None or not self.config.plugin.enabled or not self.config.live.enabled:
+            return
+        if self.client is None or self.engine is None:
+            return
+        if watcher.active():
+            self.ctx.logger.info("B站围观中，忽略新直播链接 %s", token)
+            return
+        if watcher.cooldown_remaining() > 0:
+            self.ctx.logger.info("B站围观冷却中，忽略直播链接 %s", token)
+            return
+        try:
+            ref = await asyncio.wait_for(self.client.resolve_target(target_for_token(token)), timeout=30)
+        except (ValueError, PlatformError, VideoReadError, asyncio.TimeoutError) as exc:
+            self.ctx.logger.info("B站直播链接解析失败 %s：%s", token, type(exc).__name__)
+            return
+        if ref.kind != "live":
+            return
+        try:
+            room = await asyncio.wait_for(self.client.live_room_brief(ref), timeout=30)
+        except (LoginRequired, PlatformError, VideoReadError, asyncio.TimeoutError) as exc:
+            self.ctx.logger.info("B站直播间简报读取失败：%s", type(exc).__name__)
+            return
+        if room["live_status"] != 1:
+            self.ctx.logger.info("B站直播间未开播，不发起围观判断 room=%s", ref.room_id)
+            return
+        prompt = [{"content": decision_prompt(await self._persona(), body, room, self.config.live.watch_seconds)}]
+        try:
+            decision = await self._generate_candidates(prompt, self.config, parse=parse_watch_decision)
+        except (ModelResponseError, ModelContentBlockedError) as exc:
+            self.ctx.logger.info("B站围观判断未完成：%s", type(exc).__name__)
+            return
+        note = ""
+        if decision.should_watch:
+            note = await watcher.begin(ref, session, decision.reason)
+            if note != "已开始围观":
+                self.ctx.logger.info("B站围观未开启：%s", note)
+        self.ctx.logger.info(
+            "B站围观判断：%s（%s）room=%s session=%s",
+            "去看" if decision.should_watch else "不去", decision.reason, ref.room_id, session or "无",
+        )
+
+    async def _record_live_event(self, event: str, data: Dict[str, Any]) -> None:
+        """把围观会话的开始、采样与结束写入本地状态库；失败只记日志不影响围观。"""
+        store = self.engine.store if self.engine is not None else None
+        uid = self.client.uid if self.client is not None else ""
+        if store is None or not uid:
+            return
+        try:
+            if event == "start":
+                await asyncio.to_thread(store.live_watch_start, uid, data["room_id"], data.get("title", ""), data["ts"])
+            elif event == "sample":
+                await asyncio.to_thread(
+                    store.live_watch_sample, uid, data["room_id"], data["ts"],
+                    data.get("note", ""), data.get("title", ""),
+                )
+            elif event == "end":
+                await asyncio.to_thread(
+                    store.live_watch_end, uid, data["room_id"], data["ts"],
+                    data.get("end_kind", ""), data.get("reason", ""),
+                )
+        except sqlite3.OperationalError as exc:
+            label = "库忙" if _database_busy(exc) else type(exc).__name__
+            self.ctx.logger.warning("B站围观记录写入失败：%s", label)
+
+    async def _decide_live_continue(
+        self, state: Any, sample_text: str = "", new_dynamics: Optional[List[Dict[str, Any]]] = None,
+        frame_base64: str = "",
+    ) -> Any:
+        """围观中途的综合判断：是否继续 + 现场是否值得分享；模型不可用时返回 None，保持继续看到上限。"""
+        text = exit_decision_prompt(
+            await self._persona(), state, self.config.live.watch_seconds,
+            max(0, int(self.engine.clock() - state.started_at)),
+            new_dynamics or [], bool(frame_base64),
+        )
+        content: List[Any] = [{"type": "text", "text": text}]
+        if frame_base64:
+            content.append({"type": "image", "image_base64": frame_base64, "image_format": "jpeg"})
+        prompt = [{"role": "user", "content": content}]
+        try:
+            return await self._generate_candidates(prompt, self.config, parse=parse_watch_exit_decision)
+        except (ModelResponseError, ModelContentBlockedError) as exc:
+            self.ctx.logger.info("B站继续围观判断未完成：%s", type(exc).__name__)
+            return None
+
+    async def _share_live(self, state: Any, share_text: str) -> bool:
+        """把围观现场的分享感想发到配置的 QQ 群；复用群会话解析，失败逐群记录。"""
+        group_ids = tuple(self.config.share.qq_group_ids)
+        if not group_ids or self.sharer is None:
+            return False
+        message = (
+            f"我正在看《{state.title or state.ref.room_id}》的直播，{share_text}\n"
+            f"直播间：https://live.bilibili.com/{state.ref.room_id}"
+        )
+        sent = False
+        for group_id in group_ids:
+            try:
+                stream = await self.sharer.resolve(str(group_id))
+                await self.sharer.send.text(message, stream["session_id"])
+                sent = True
+            except Exception as exc:
+                self.ctx.logger.warning("B站直播分享到群 %s 失败：%s", group_id, type(exc).__name__)
+        return sent
+
+    async def _announce_live(self, text: str, session: str) -> None:
+        if session:
+            await self._respond(session, text, True)
 
     async def _generate(self, prompt: Any, cfg: AutopilotConfig) -> str:
         return await self._generate_candidates(prompt, cfg)
@@ -608,15 +812,19 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                     except (LoginRequired, ModelResponseError, PlatformError) as exc:
                         await self.engine.pause(str(exc))
                 if self.engine is not None and not self.engine.paused and self.config.plugin.enabled:
-                    if await self.engine.check_due_visibility():
-                        self.ctx.logger.warning("B站连续多条评论展示异常，已暂缓一级评论。30 分钟后自动复查")
-                    if self.config.replies.enabled:
-                        await self.engine.reply_round()
-                    with self.engine.scheduled_tick():
-                        result = await self.engine.round()
-                    # 评论正文和账号凭据仅写入插件私有数据，不进入公共日志。
-                    self.ctx.logger.info("B站浏览轮次结束：%s", "已暂停" if self.engine.paused else "完成")
-                    del result
+                    if self._live_watcher is not None and self._live_watcher.active():
+                        # 围观直播期间不刷其他视频，也不检查 B 站回复；结束后由 wake 立即恢复调度。
+                        self.ctx.logger.info("B站围观直播间期间跳过浏览轮次：%s", self._live_watcher.defer_note())
+                    else:
+                        if await self.engine.check_due_visibility():
+                            self.ctx.logger.warning("B站连续多条评论展示异常，已暂缓一级评论。30 分钟后自动复查")
+                        if self.config.replies.enabled:
+                            await self.engine.reply_round()
+                        with self.engine.scheduled_tick():
+                            result = await self.engine.round()
+                        # 评论正文和账号凭据仅写入插件私有数据，不进入公共日志。
+                        self.ctx.logger.info("B站浏览轮次结束：%s", "已暂停" if self.engine.paused else "完成")
+                        del result
                 try:
                     delay = (
                         await _finish_store_operation(self.engine.next_check_delay())
@@ -694,9 +902,21 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                 state = "浏览中 · 待试发一条"
             elif stats["visibility_probe_check_at"]:
                 state = "浏览中 · 试发待核对"
+        watcher = self._live_watcher
+        live = ""
+        if watcher is not None and watcher.active() and watcher.state is not None:
+            live_state = watcher.state
+            remaining = max(0, int(live_state.deadline - now))
+            latest = live_state.samples[-1]["text"][:200] if live_state.samples else "还没有现场内容，正在读取"
+            live = (
+                f"正在围观《{live_state.title or live_state.ref.room_id}》"
+                f" · https://live.bilibili.com/{live_state.ref.room_id}\n"
+                f"剩约 {remaining} 秒；最新现场：{latest}"
+            )
         return {
             "account": f"{self.client.name}（UID {uid}）" if uid else "尚未登录，可在本页扫码登录",
             "state": state,
+            "live": live,
             "mode": (self.engine.publication_status(stats) or "允许自动评论")
             if cfg.comment.publish_enabled else "仅预览评论",
             "visibility": visibility,
@@ -754,6 +974,13 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
     @API("autopilot_records", description="分页读取当前 B 站账号的浏览、评论或自主决定记录", version="1")
     async def autopilot_records(self, kind: str = "visits", search: str = "", page: int = 1) -> Dict[str, Any]:
         assert self.engine is not None and self.client is not None
+        if kind == "live_watches":
+            data = await asyncio.to_thread(self.engine.store.live_watch_summary, self.client.uid, search, page)
+            return {
+                "rows": [live_watch_row(row, self.config.browse.timezone) for row in data["rows"]],
+                "pagination": data["pagination"],
+                "is_reply": False,
+            }
         data = await asyncio.to_thread(self.engine.store.page_records, self.client.uid, kind, search, page)
         return {
             "rows": [record_row(row, kind, self.config.browse.timezone) for row in data["rows"]],
