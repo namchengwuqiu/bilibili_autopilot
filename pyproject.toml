@@ -1,6 +1,6 @@
 [project]
 name = "maibot-bilibili-autopilot"
-version = "0.9.3"
+version = "0.10.0"
 description = "Browse Bilibili recommendations and selectively comment with MaiBot"
 requires-python = ">=3.10"
 dependencies = [

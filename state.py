@@ -42,6 +42,18 @@ class VisibilitySchedule:
         return float(self.held) + (86400 if self.check_at else VISIBILITY_PROBE_INTERVAL)
 
 
+def like_search_clause(search: str, clause: str) -> "tuple[str, list[str]]":
+    """把用户搜索词转成安全的 LIKE 条件片段与参数；空搜索返回空片段。
+
+    clause 为带 ESCAPE 的匹配表达式，其中的 ? 按数量重复填充同一安全词。
+    """
+    keyword = search.strip()
+    if not keyword:
+        return "", []
+    pattern = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f" AND ({clause})", [f"%{pattern}%"] * clause.count("?")
+
+
 class StateStore:
     def __init__(self, path: Path):
         self.path = path
@@ -132,6 +144,14 @@ class StateStore:
                     item_id TEXT NOT NULL, mode TEXT NOT NULL, ts REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS analyses_account_time ON analyses(uid,kind,ts);
+                CREATE TABLE IF NOT EXISTS live_watches (
+                    id INTEGER PRIMARY KEY, uid TEXT NOT NULL, room_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '', started_at REAL NOT NULL,
+                    updated_at REAL NOT NULL, ended_at REAL NOT NULL DEFAULT 0,
+                    end_kind TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS live_watches_room ON live_watches(uid, room_id, id DESC);
                 CREATE TABLE IF NOT EXISTS read_recovery (
                     uid TEXT NOT NULL, stage TEXT NOT NULL, failures INTEGER NOT NULL,
                     retry_at REAL NOT NULL, reason TEXT NOT NULL, updated_at REAL NOT NULL,
@@ -374,6 +394,64 @@ class StateStore:
     def set_meta(self, key: str, value: str) -> None:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, value))
+
+    def live_watch_start(self, uid: str, room_id: str, title: str, ts: float) -> None:
+        with self.connect(durable=True) as db, db:
+            db.execute(
+                "INSERT INTO live_watches (uid, room_id, title, started_at, updated_at) VALUES (?,?,?,?,?)",
+                (uid, room_id, title, ts, ts),
+            )
+
+    def live_watch_sample(self, uid: str, room_id: str, ts: float, note: str, title: str = "") -> None:
+        """更新该账号此房间仍在进行中的最近一次围观；没有进行中的会话时保持不变。"""
+        with self.connect() as db, db:
+            db.execute(
+                "UPDATE live_watches SET updated_at=?, note=?, title=CASE WHEN ?<>'' THEN ? ELSE title END "
+                "WHERE id=(SELECT id FROM live_watches WHERE uid=? AND room_id=? AND ended_at=0 ORDER BY id DESC LIMIT 1)",
+                (ts, note[:300], title, title, uid, room_id),
+            )
+
+    def live_watch_end(self, uid: str, room_id: str, ended_at: float, end_kind: str, reason: str = "") -> None:
+        with self.connect() as db, db:
+            db.execute(
+                "UPDATE live_watches SET ended_at=?, end_kind=?, reason=? "
+                "WHERE id=(SELECT id FROM live_watches WHERE uid=? AND room_id=? AND ended_at=0 ORDER BY id DESC LIMIT 1)",
+                (ended_at, end_kind, reason[:200], uid, room_id),
+            )
+
+    def live_watch_summary(self, uid: str, search: str = "", page: int = 1) -> Dict[str, Any]:
+        """按房间聚合围观历史：一个房间一行，附该房间最近若干次会话明细。"""
+        if type(page) is not int or page < 1 or not isinstance(search, str) or len(search) > 200:
+            raise ValueError("搜索内容或页码无效")
+        where, args = "uid=?", [uid]
+        clause, extra_args = like_search_clause(search, "title LIKE ? ESCAPE '\\' OR room_id LIKE ? ESCAPE '\\'")
+        where += clause
+        args += extra_args
+        with self.connect() as db:
+            total = db.execute(f"SELECT count(DISTINCT room_id) FROM live_watches WHERE {where}", args).fetchone()[0]
+            pages = max(1, (total + 19) // 20)
+            page = min(page, pages)
+            rooms = db.execute(
+                f"SELECT room_id, max(title) AS title, count(*) AS sessions, min(started_at) AS first_start, "
+                f"max(started_at) AS last_start FROM live_watches WHERE {where} "
+                f"GROUP BY room_id ORDER BY last_start DESC LIMIT 20 OFFSET ?",
+                args + [(page - 1) * 20],
+            ).fetchall()
+            result = []
+            for room in rooms:
+                sessions = [
+                    dict(row) for row in db.execute(
+                        "SELECT title, started_at, updated_at, ended_at, end_kind, reason, note "
+                        "FROM live_watches WHERE uid=? AND room_id=? ORDER BY id DESC LIMIT 50",
+                        (uid, room["room_id"]),
+                    ).fetchall()
+                ]
+                result.append({
+                    "room_id": room["room_id"], "title": room["title"], "sessions": room["sessions"],
+                    "first_start": room["first_start"], "last_start": room["last_start"],
+                    "session_rows": sessions,
+                })
+        return {"rows": result, "pagination": {"page": page, "pages": pages, "total": total}}
 
     def visit(
         self, uid: str, bvid: str, mode: str, ts: float, outcome: str, detail: str, retryable: Optional[bool] = None
@@ -1034,10 +1112,9 @@ class StateStore:
             raise ValueError("记录类型、搜索内容或页码无效")
         table, searchable = sources[kind]
         where, args = "uid=?", [uid]
-        if search.strip():
-            pattern = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            where += f" AND ({searchable}) LIKE ? ESCAPE '\\'"
-            args.append("%" + pattern + "%")
+        clause, extra_args = like_search_clause(search, f"{searchable} LIKE ? ESCAPE '\\'")
+        where += clause
+        args += extra_args
         with self.connect() as db:
             total = db.execute(f"SELECT count(*) FROM {table} WHERE {where}", args).fetchone()[0]
             pages = max(1, (total + 19) // 20)

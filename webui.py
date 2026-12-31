@@ -142,3 +142,50 @@ def retry_status(row: Dict[str, Any], timezone: str) -> str:
     if row.get('retry_at',0) > 0:
         return f"已失败 {failures} 次，{local_time(row['retry_at'],timezone)} 起可重查；最多再查 {MAX_FAILURES-failures} 次"
     return '不自动重查，请检查错误原因'
+
+
+LIVE_END_OUTCOMES = {
+    "cap": "看完围观时长上限",
+    "self_exit": "麦麦自主决定退出",
+    "offline": "直播结束或未开播",
+    "failed": "现场读取连续失败",
+    "stopped": "手动停止或配置关闭",
+    "": "异常中断（进程重启）",
+}
+
+
+def live_watch_row(room: Dict[str, Any], timezone: str) -> Dict[str, Any]:
+    """把聚合后的房间围观历史整理成数据记录表的一行；同一直播间收纳在一行内。"""
+    room_id = str(room["room_id"])
+    last = room["session_rows"][0] if room["session_rows"] else {}
+    detail_lines = []
+    for session in room["session_rows"][:10]:
+        start = local_time(session["started_at"], timezone)
+        duration = max(0, int((session["ended_at"] or session["updated_at"]) - session["started_at"]))
+        label = LIVE_END_OUTCOMES.get(session["end_kind"], session["end_kind"])
+        line = f"{start} 起 · {duration // 60}分{duration % 60}秒 · {label}"
+        if session["reason"]:
+            line += f"（{session['reason'][:60]}）"
+        detail_lines.append(line)
+    duration_total = max(0, int((last.get("ended_at") or last.get("updated_at") or 0) - last.get("started_at", 0)))
+    result = {
+        "time": local_time(room["last_start"], timezone),
+        "title": f"《{room['title'] or room_id}》直播间 {room_id}",
+        "bvid": room_id,
+        "url": f"https://live.bilibili.com/{room_id}",
+        "outcome": LIVE_END_OUTCOMES.get(str(last.get("end_kind", "")), str(last.get("end_kind", ""))),
+        "mode": f"围观 {room['sessions']} 次",
+        "interest": f"最近一次 {duration_total // 60}分{duration_total % 60}秒",
+        "comment": "\n".join(detail_lines) if detail_lines else "没有会话明细",
+        "reason": str(last.get("reason") or ""),
+        "source": "看直播模式",
+        "rpid": "",
+        "summary": (detail_lines[0] if detail_lines else "")[:100],
+        "next_time": "",
+    }
+    result["visibility"] = ""
+    result.update(sender="", incoming="", target="", source_rpid="",
+                  first_time=local_time(room["first_start"], timezone),
+                  updated_time=local_time(last.get("ended_at") or last.get("updated_at") or room["last_start"], timezone),
+                  send_time="", retry_status="")
+    return result
