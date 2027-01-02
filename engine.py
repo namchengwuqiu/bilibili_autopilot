@@ -49,6 +49,7 @@ from .models import (
     repeats_framing,
     reply_prompt,
     support_prompt,
+    visibility_results,
 )
 from .state import StateStore, VISIBLE_RESULTS
 
@@ -806,7 +807,7 @@ class Autopilot:
         if stats["visibility_probe_check_at"]:
             due, action = stats["visibility_probe_check_at"], "核对试发评论"
         elif not due or stats["visibility_probe_at"] <= due:
-            due, action = stats["visibility_probe_at"], "可试发一条"
+            due, action = stats["visibility_probe_at"], "试发等待期结束"
         if due <= self.clock():
             return "等待核对发送结果" if stats["unresolved"] else "已到展示复查时间"
         when = datetime.fromtimestamp(due, ZoneInfo(cfg.browse.timezone)).strftime("%m-%d %H:%M")
@@ -830,12 +831,50 @@ class Autopilot:
         when = datetime.fromtimestamp(until, ZoneInfo(cfg.browse.timezone)).strftime("%m-%d %H:%M:%S")
         return f"评论冷却中，最早 {when} 可再次评论"
 
-    async def candidate_pool_status(self) -> str:
-        cfg = self.get_config()
-        rows = await asyncio.to_thread(self.store.candidates, self.client.uid,
-                                       lambda item: not self.filter_item(item, cfg), self.clock(),
-                                       cfg.browse.backlog_max_items, ready_only=False)
-        return f"{len(rows)} / {cfg.browse.backlog_max_items}；可发送时独立选片，可选择不评论；候选不保证发送"
+    def probe_window(self, stats: Dict[str, Any], cfg: AutopilotConfig, now: float) -> str:
+        """仅解释本地条件允许的最早时间，不预订试发，也不改变调度。"""
+        if not stats["visibility_hold"]:
+            return "当前未触发展示保护"
+        if self.paused:
+            return "已暂停，恢复后重新判断"
+        if not self._can_track_visibility():
+            return "自动发布或展示跟踪已关闭"
+        if stats["unresolved"]:
+            return "发送结果待人工核对，禁止试发"
+        if stats["visibility_probe_check_at"] and now < stats["visibility_probe_at"]:
+            return "已试发，等待核对结果"
+        due = max(now, stats["visibility_probe_at"])
+        if stats["last_attempt"]:
+            due = max(due, stats["last_attempt"] + cfg.comment.min_interval_seconds)
+        browse = cfg.browse
+        if stats["attempts"] >= cfg.comment.per_day or stats["views"] >= browse.videos_per_day:
+            due = max(due, next_local_day(now, browse.timezone))
+        due = next_active_time(due, browse.timezone, browse.active_start_hour, browse.active_end_hour)
+        when = datetime.fromtimestamp(due, ZoneInfo(browse.timezone)).strftime("%m-%d %H:%M:%S")
+        return ("已到试发时间" if due <= now else f"最早 {when}") + "，有合适内容且通过审核才会试发一条"
+
+    async def overview_snapshot(self, uid: str, cfg: AutopilotConfig) -> Dict[str, Any]:
+        """管理页和聊天查询使用相同的只读统计，不清理候选或访问平台。"""
+        now = self.clock()
+        timezone = cfg.browse.timezone
+        snapshot = await asyncio.to_thread(
+            self.store.overview_snapshot, uid, now, timezone, local_day_start(now, timezone),
+            eligible=lambda item: not self.filter_item(item, cfg),
+            backlog_limit=cfg.browse.backlog_max_items,
+        )
+        check = snapshot["last_check"]
+        visibility = "等待新评论核对" if cfg.comment.track_visibility else "自动跟踪已关闭"
+        if check:
+            when = datetime.fromtimestamp(check["checked"], ZoneInfo(timezone)).strftime("%m-%d %H:%M:%S")
+            visibility = f"{when} {check['bvid']} · {visibility_results(check)}"
+        count = snapshot["adverse_streak"]
+        snapshot["visibility"] = visibility
+        snapshot["visibility_streak"] = f"连续 {count} 条一级评论两次核对均异常" if count else "暂无连续展示异常"
+        snapshot["probe_window"] = self.probe_window(snapshot["stats"], cfg, now)
+        snapshot["candidate_pool"] = (
+            f"{snapshot['candidate_count']} / {cfg.browse.backlog_max_items}；可发送时独立选片，可选择不评论；候选不保证发送"
+        )
+        return snapshot
 
     async def round(self, preview: bool = False) -> str:
         if self.lock.locked():
@@ -1493,13 +1532,14 @@ class Autopilot:
     async def status(self) -> str:
         cfg = self.get_config()
         uid = self.client.uid
-        stats = await asyncio.to_thread(self.store.stats, uid, local_day_start(self.clock(), cfg.browse.timezone))
+        snapshot = await self.overview_snapshot(uid, cfg)
+        stats = snapshot["stats"]
         mode = "自动发布" if cfg.comment.publish_enabled else "预览"
         behavior = "自主决定刷不刷" if cfg.browse.autonomous_enabled else "固定间隔浏览"
         control = "暂停" if self.paused else "运行"
-        choice = await asyncio.to_thread(self.store.latest_browse_decision, uid)
+        choice = snapshot["choice"]
         autonomy = ""
-        waits = await asyncio.to_thread(self.store.recoveries, uid)
+        waits = snapshot["recoveries"]
         recovery = "\n".join(
             f"读取恢复：{w['stage']}；{w['reason']}；{local_time}"
             for w in waits
@@ -1507,7 +1547,7 @@ class Autopilot:
                 datetime.fromtimestamp(w["retry_at"], ZoneInfo(cfg.browse.timezone)).strftime("%m-%d %H:%M:%S")
             ]
         )
-        usage = await asyncio.to_thread(self.store.model_usage, uid, local_day_start(self.clock(), cfg.browse.timezone))
+        usage = snapshot["daily_usage"][0]
         if choice:
             autonomy = (
                 f"\n最近自主决定：{'去浏览' if choice['should_browse'] else '暂时不刷'}；{choice['reason']}"
@@ -1519,7 +1559,10 @@ class Autopilot:
             f"\n跟进回复：{'开启' if cfg.replies.enabled else '关闭'}；今日发送尝试：{stats['reply_attempts']}/{cfg.replies.per_day}"
             f"；今日分析：{stats['reply_analyses']}/{cfg.replies.analyses_per_day}"
             f"\n评论发送状态：{self.publication_status(stats) or self.comment_cooldown(stats, cfg) or '已满足发送间隔'}"
-            f"\n评论候选：{await self.candidate_pool_status()}"
+            f"\n最近自动核对：{snapshot['visibility']}"
+            f"\n展示记录：{snapshot['visibility_streak']}"
+            f"\n保护期试发：{snapshot['probe_window']}"
+            f"\n评论候选：{snapshot['candidate_pool']}"
             f"\n待核对：{', '.join(stats['unresolved']) or '无'}\n暂停原因：{self.pause_reason or '无'}"
             f"{autonomy}\n{recovery}\n今日模型调用：{usage['calls']}；累计 {usage['elapsed_seconds']} 秒"
             f"\n最近结果：{self.last_result[:1200]}"

@@ -304,6 +304,16 @@
                 },
                 {
                   "type": "text",
+                  "label": "连续展示异常",
+                  "value": {"source": "overview", "field": "visibility_streak"}
+                },
+                {
+                  "type": "text",
+                  "label": "保护期试发",
+                  "value": {"source": "overview", "field": "probe_window"}
+                },
+                {
+                  "type": "text",
                   "label": "评论候选池",
                   "value": {"source": "overview", "field": "candidate_pool"}
                 },

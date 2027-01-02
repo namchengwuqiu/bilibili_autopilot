@@ -18,6 +18,7 @@ import httpx
 from local_bilibili_autopilot.client import BiliClient, PlatformError, PublishNotSent, UnknownPublish, subtitle_url
 from local_bilibili_autopilot.config import AutopilotConfig
 from local_bilibili_autopilot.models import (
+    DecisionValidationError,
     IncomingReply,
     ModelContentBlockedError,
     ModelResponseError,
@@ -111,7 +112,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         feed.assert_awaited_once()
 
     async def test_reply_feed_pagination_uses_documented_cursor_and_stops(self):
-        bvid='BV1xx411c7mD';aid=video.Video(bvid=bvid).get_aid();now=time.time()
+        bvid = "BV1xx411c7mD"
+        aid = video.Video(bvid=bvid).get_aid()
+        now = time.time()
         own={'600':{'bvid':bvid,'root_rpid':500,'root_text':'根评论','text':'自己跟进过的回复'}}
         row={'user':{'mid':2,'nickname':'别人'},'reply_time':now,
              'item':{'business_id':1,'subject_id':aid,'root_id':500,'source_id':901,'target_id':600,'source_content':'继续回复麦麦'}}
@@ -393,6 +396,25 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([c.kwargs["model_name"] for c in generate.await_args_list], ["first", "second"])
                 self.assertTrue(all(c.kwargs["task_name"] == "replyer" for c in generate.await_args_list))
                 self.assertTrue(all("max_tokens" not in c.kwargs for c in generate.await_args_list))
+
+    async def test_model_fallback_logs_stage_and_validation_category_only(self):
+        plugin = BilibiliAutopilotPlugin()
+        generate = AsyncMock(side_effect=[{"response": "PRIVATE"}, {"response": "valid"}])
+        messages = []
+        logger = SimpleNamespace(warning=lambda fmt, *args: messages.append(fmt % args))
+        plugin._ctx = SimpleNamespace(llm=SimpleNamespace(generate=generate), logger=logger)
+        cfg = AutopilotConfig()
+
+        def parse(text):
+            if text != "valid":
+                raise DecisionValidationError("candidate_draft", text)
+            return text
+
+        prompt = [{"role": "system", "content": "[autopilot:candidate]"}]
+        self.assertEqual(await plugin._generate_candidates(prompt, cfg, parse=parse), "valid")
+        self.assertIn("[candidate]", messages[0])
+        self.assertIn("[candidate_draft]", messages[0])
+        self.assertNotIn("PRIVATE", messages[0])
 
     async def test_all_model_timeouts_are_bounded_and_private(self):
         plugin = BilibiliAutopilotPlugin()

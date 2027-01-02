@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import json
 
-from .models import Visibility
+from .models import visibility_results
 from .sharing import SHARE_OUTCOMES
 from .state import MAX_FAILURES, RETRY_OUTCOMES
 
@@ -56,12 +56,7 @@ def record_row(row: Dict[str, Any], kind: str, timezone: str) -> Dict[str, Any]:
         if not check:
             result["visibility"] = "未跟踪"
         elif check["result"]:
-            first_enum = Visibility.__members__.get(check["first_result"])
-            final_enum = Visibility.__members__.get(check["result"])
-            stages = [first_enum.value if first_enum is not None else str(check["first_result"])]
-            if not check["next_at"]:
-                stages.append(final_enum.value if final_enum is not None else str(check["result"]))
-            result["visibility"] = " → ".join(stages) + " · " + local_time(check["checked"], timezone)
+            result["visibility"] = visibility_results(check) + " · " + local_time(check["checked"], timezone)
         else:
             result["visibility"] = "尚未核对"
     result.update(sender='',incoming='',target='',source_rpid='',first_time='',updated_time='',send_time='',retry_status='')

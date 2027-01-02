@@ -289,7 +289,8 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
     async def test_received_reply_records_are_account_scoped_and_show_original_message(self):
         message=IncomingReply(ITEM.bvid,ITEM.aid,500,900,500,'2','对方','请问你说的是哪一段？','自己的原话','自己的原话',self.plugin.engine.clock())
         store=self.plugin.engine.store
-        store.receive_replies('1',[message]);store.receive_replies('2',[message])
+        store.receive_replies("1", [message])
+        store.receive_replies("2", [message])
         store.decide_reply('1',900,'preview',self.plugin.engine.clock(),'would_reply','就是主题旋律那一段。','自然接话')
         data=await self.plugin.autopilot_records(kind='replies')
         self.assertTrue(data['is_reply'])
@@ -363,7 +364,53 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("一级评论暂缓", overview["state"])
         self.assertEqual(overview["next_check"], "12-16 10:30 复查展示")
         self.assertIn("复查", overview["mode"])
+        self.assertIn("12-16 16:00:00", overview["probe_window"])
         self.client.comment_visibility.assert_not_awaited()
+
+    async def test_display_diagnostics_match_chat_and_stop_at_first_non_adverse_check(self):
+        await self.plugin.engine.start()
+        store = self.plugin.engine.store
+        now = datetime(2026, 12, 16, 20, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        self.plugin.engine.clock = lambda: now
+        store.set_meta("visibility_hold:1", str(now))
+        with store.connect() as db:
+            for i, (uid, result) in enumerate([
+                ("1", "AUTHOR"), ("1", "UNKNOWN"), ("1", "DIFFERENT"), ("1", "AUTHOR"), ("2", "LISTED"),
+            ]):
+                ts = now - 4000 + i
+                bvid = f"BV123456789{i}"
+                db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?)",
+                           (uid, bvid, ts, "示例", str(i), "sent", str(i)))
+                db.execute("INSERT INTO comment_checks VALUES (?,?,?,?,?,?,?,?)",
+                           (uid, bvid, str(i), ts, 0, ts + 2400, "AUTHOR", result))
+        overview = await self.plugin.autopilot_overview()
+        status = await self.plugin.engine.status()
+        self.assertIn("连续 2 条", overview["visibility_streak"])
+        self.assertIn("两次均为「仅发布账号按编号查到，访客未查到」", overview["visibility"])
+        self.assertIn("12-17 09:00:00", overview["probe_window"])
+        for field in ("visibility", "visibility_streak", "probe_window"):
+            self.assertIn(overview[field], status)
+        store.set_meta("visibility_reset:1", str(now))
+        self.assertIn("暂无连续", (await self.plugin.autopilot_overview())["visibility_streak"])
+        self.client.comment_visibility.assert_not_awaited()
+        self.client.publish.assert_not_awaited()
+
+    async def test_probe_window_accounts_for_quota_cooldown_pause_and_unresolved(self):
+        engine = self.plugin.engine
+        await engine.start()
+        now = datetime(2026, 12, 16, 10, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        engine.clock = lambda: now
+        engine.store.set_meta("visibility_hold:1", str(now - 21600))
+        stats = engine.store.stats("1", 0)
+        cfg = self.plugin.config
+        stats["last_attempt"] = now - cfg.comment.min_interval_seconds + 60
+        self.assertIn("10:01:00", engine.probe_window(stats, cfg, now))
+        stats["attempts"] = cfg.comment.per_day
+        self.assertIn("12-17 09:00:00", engine.probe_window(stats, cfg, now))
+        stats["unresolved"] = [ITEM.bvid]
+        self.assertIn("人工核对", engine.probe_window(stats, cfg, now))
+        await self.plugin.autopilot_command("/bili_auto pause")
+        self.assertIn("已暂停", (await self.plugin.autopilot_overview())["probe_window"])
 
     async def test_overview_shows_ready_and_pending_probe(self):
         await self.plugin.engine.start()
@@ -379,6 +426,13 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         overview = await self.plugin.autopilot_overview()
         self.assertIn("试发待核对", overview["state"])
         self.assertEqual(overview["next_check"], "12-16 10:10 核对试发评论")
+        self.assertIn("等待核对结果", overview["probe_window"])
+        with store.connect() as db:
+            db.execute("UPDATE comment_checks SET first_result='AUTHOR',result='AUTHOR',checked=?,next_at=?",
+                       (now + 600, now + 2400))
+        overview = await self.plugin.autopilot_overview()
+        self.assertIn("待第二次核对", overview["visibility"])
+        self.assertIn("暂无连续", overview["visibility_streak"])
         self.client.publish.assert_not_awaited()
 
     async def test_unresolved_post_displays_send_hold_without_pausing_browsing(self):

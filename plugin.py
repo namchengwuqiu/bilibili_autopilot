@@ -16,7 +16,7 @@ import httpx
 from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.types import HookMode, HookOrder
 
-from .activity import HistoryHandoff, activity_query, query_activity, reply_message_key
+from .activity import HistoryHandoff, activity_query, query_activity
 from .client import BiliClient, LoginRequired, PlatformError, visibility_request_timeout
 from .config import AutopilotConfig
 from .engine import Autopilot, ReadWaiting, generate_decision
@@ -28,7 +28,6 @@ from .models import (
     ModelTimeoutError,
     VideoItem,
     Visibility,
-    local_day_start,
     parse_share_text,
     parse_support,
     polish_prompt,
@@ -332,11 +331,12 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                 raw = self._model_text(response)
                 try:
                     result = parse(raw)
-                except ValueError:
+                except ValueError as exc:
                     if index + 1 == len(attempts):
                         raise
                     # 校验不通过时切换候选；有效的休息、放弃选片或否决复核都属于成功判断。
-                    raise ModelResponseError("模型回答未通过当前阶段的格式校验") from None
+                    code = exc.code if isinstance(exc, DecisionValidationError) else "format"
+                    raise ModelResponseError(f"模型回答未通过格式校验 [{code}]") from None
                 outcome = "success"
                 return result
             except asyncio.CancelledError:
@@ -367,7 +367,8 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                     )
             if index + 1 < len(attempts):
                 self.ctx.logger.warning(
-                    "B站模型未返回有效正文：%s（候选 %s/%s）；%s；切换下一个模型",
+                    "B站模型未返回有效正文 [%s]：%s（候选 %s/%s）；%s；切换下一个模型",
+                    stage,
                     model or task_name,
                     index + 1,
                     len(attempts),
@@ -661,29 +662,15 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
         assert self.engine is not None and self.client is not None
         cfg = self.config
         uid = self.client.uid
-        now = self.engine.clock()
-        snapshot = await asyncio.to_thread(
-            self.engine.store.overview_snapshot, uid, now, cfg.browse.timezone,
-            local_day_start(now, cfg.browse.timezone),
-            eligible=lambda item: not self.engine.filter_item(item, cfg),
-            backlog_limit=cfg.browse.backlog_max_items,
-        )
+        snapshot = await self.engine.overview_snapshot(uid, cfg)
         stats = snapshot["stats"]
         choice = snapshot["choice"]
         reply_last = snapshot["reply_last"]
         last_share = snapshot["last_share"]
-        check = snapshot["last_check"]
-        visibility = "等待新评论核对" if cfg.comment.track_visibility else "自动跟踪已关闭"
-        if check:
-            checked_at = local_time(check["checked"], cfg.browse.timezone)
-            vis_enum = Visibility.__members__.get(check["result"])
-            vis_label = vis_enum.value if vis_enum is not None else str(check["result"])
-            visibility = f"{checked_at} {check['bvid']} · {vis_label}"
         recoveries = snapshot["recoveries"]
         daily_usage = snapshot["daily_usage"]
         usage = daily_usage[0]
         busy = self._job is not None and not self._job.done()
-        candidate_count = snapshot["candidate_count"]
         held = cfg.comment.publish_enabled and stats["visibility_hold"]
         state = "自主运行中" if cfg.browse.autonomous_enabled else "定时运行中"
         if self.engine.paused:
@@ -699,8 +686,10 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
             "state": state,
             "mode": (self.engine.publication_status(stats) or "允许自动评论")
             if cfg.comment.publish_enabled else "仅预览评论",
-            "visibility": visibility,
-            "candidate_pool": f"{candidate_count} / {cfg.browse.backlog_max_items}；可发送时独立选片，可选择不评论；候选不保证发送",
+            "visibility": snapshot["visibility"],
+            "visibility_streak": snapshot["visibility_streak"],
+            "probe_window": snapshot["probe_window"],
+            "candidate_pool": snapshot["candidate_pool"],
             "comment_cooldown": (self.engine.publication_hold(stats)
                                  or self.engine.comment_cooldown(stats, cfg) or "已满足发送间隔")
             if cfg.comment.publish_enabled

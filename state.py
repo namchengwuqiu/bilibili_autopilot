@@ -980,6 +980,26 @@ class StateStore:
                 break
         return count
 
+    @staticmethod
+    def _adverse_streak(db: sqlite3.Connection, uid: str) -> int:
+        """按发送顺序统计上次解除保护以来的连续异常。尚在核对的新评论不计入。"""
+        rows = db.execute(
+            "SELECT c.first_result,c.result,c.next_at FROM attempts a LEFT JOIN comment_checks c "
+            "ON a.uid=c.uid AND a.bvid=c.bvid AND a.rpid=c.rpid "
+            "WHERE a.uid=? AND a.status='sent' AND a.ts>coalesce("
+            "(SELECT cast(value AS REAL) FROM meta WHERE key=?),0) ORDER BY a.ts DESC",
+            (uid, "visibility_reset:" + uid),
+        )
+        streak = 0
+        for row in rows:
+            if row["next_at"] and not streak:
+                continue
+            if (row["next_at"] != 0 or row["first_result"] not in ADVERSE_VISIBILITY
+                    or row["result"] not in ADVERSE_VISIBILITY):
+                break
+            streak += 1
+        return streak
+
     def overview_snapshot(
         self,
         uid: str,
@@ -1000,9 +1020,11 @@ class StateStore:
             ).fetchone()
             reply_poll_row = db.execute("SELECT last_checked FROM reply_poll WHERE uid=?", (uid,)).fetchone()
             last_check = db.execute(
-                "SELECT bvid,checked,result FROM comment_checks WHERE uid=? AND checked>0 ORDER BY checked DESC LIMIT 1",
+                "SELECT bvid,checked,first_result,result,next_at FROM comment_checks "
+                "WHERE uid=? AND checked>0 ORDER BY checked DESC LIMIT 1",
                 (uid,),
             ).fetchone()
+            streak = self._adverse_streak(db, uid)
             share_row = db.execute("SELECT * FROM video_shares WHERE uid=? ORDER BY ts DESC LIMIT 1", (uid,)).fetchone()
             recoveries = [
                 dict(row) for row in db.execute("SELECT * FROM read_recovery WHERE uid=? ORDER BY retry_at", (uid,))
@@ -1014,6 +1036,7 @@ class StateStore:
             "choice": dict(choice_row) if choice_row else None,
             "reply_last": reply_poll_row[0] if reply_poll_row else 0,
             "last_check": dict(last_check) if last_check else None,
+            "adverse_streak": streak,
             "last_share": dict(share_row) if share_row else None,
             "recoveries": recoveries,
             "daily_usage": daily_usage,
