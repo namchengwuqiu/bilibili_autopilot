@@ -2,9 +2,9 @@
 
 from datetime import datetime
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html import unescape
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import base64
@@ -39,36 +39,56 @@ STATUS_LABELS = {
 }
 
 
-def latest_user_message(items: Any) -> Tuple[str, str]:
-    """只识别宿主包裹的真实用户消息，不从正文、工具结果或系统提醒提取消息 ID。"""
-    key = ""
-    question = ""
+@dataclass(frozen=True)
+class PlannerMessage:
+    index: int
+    key: str
+    text: str
+    quotes: Tuple[str, ...]
+    own: bool
+    session: str
+
+
+def planner_messages(items: Any) -> List[PlannerMessage]:
+    """只解析宿主封套。正文、工具结果和后续多媒体片段里的标签不能充当消息或引用。"""
+    messages = []
     if not isinstance(items, list):
-        return key, question
-    for item in items:
+        return messages
+    for index, item in enumerate(items):
         if not isinstance(item, dict) or item.get("item_type") != "UserMessageItem":
             continue
         parts = item.get("parts", [])
-        if not isinstance(parts, list):
+        if not isinstance(parts, list) or not parts or not isinstance(parts[0], dict):
             continue
-        for part in parts:
-            if not isinstance(part, dict) or part.get("type") != "text":
-                continue
-            text = part.get("text", "")
-            if not isinstance(text, str):
-                continue
-            if text.startswith("<plugin_proactive_task "):
-                key = ""  # 主动任务不能复用上一条用户问题的查询结果。
-                question = ""
-                continue
-            header = re.match(r'\A<message\s+([^>\n]*)>\n', text)
-            if header is None or 'is_self_message="true"' in header[1]:
-                continue
-            match = re.search(r'\bmsg_id="([^"]+)"', header[1])
-            if match:
-                key = unescape(match[1])
-                question = text[header.end():]
-    return key, question
+        text = parts[0].get("text")
+        if parts[0].get("type") != "text" or not isinstance(text, str):
+            continue
+        if text.startswith("<plugin_proactive_task "):
+            messages.clear()
+            continue
+        header = re.match(r'\A<message\s+([^>\n]*)>\n?', text)
+        if not header:
+            continue
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', header[1]))
+        if attrs.get("msg_id"):
+            # QQ 的 @、引用后的正文可能各占一个片段，按宿主可见正文的顺序拼接。
+            body = text[header.end():] + "".join(
+                part["text"] for part in parts[1:] if isinstance(part, dict)
+                and part.get("type") == "text" and isinstance(part.get("text"), str)
+            )
+            messages.append(PlannerMessage(
+                index, unescape(attrs["msg_id"]), body,
+                tuple(q for q in unescape(attrs.get("quote", "")).split(",") if q),
+                attrs.get("is_self_message") == "true", unescape(attrs.get("session_id", "")),
+            ))
+    return messages
+
+
+def latest_user_message(items: Any) -> Tuple[str, str]:
+    for message in reversed(planner_messages(items)):
+        if not message.own:
+            return message.key, message.text
+    return "", ""
 
 
 def latest_message_key(items: Any) -> str:
@@ -273,6 +293,8 @@ class HistoryTurn:
     revision: int = 0
     uid: str = ""
     prompt: str = ""
+    # 同一轮可能有多人发言，回复目标未必是最后一条。每个目标只绑定对应的群分享。
+    share_prompts: Dict[Tuple[str, str, str], str] = field(default_factory=dict)
 
 
 class HistoryHandoff:

@@ -16,7 +16,7 @@ import httpx
 from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.types import HookMode, HookOrder
 
-from .activity import HistoryHandoff, activity_query, query_activity
+from .activity import HistoryHandoff, activity_query, query_activity, reply_message_key
 from .client import BiliClient, LoginRequired, PlatformError, visibility_request_timeout
 from .config import AutopilotConfig
 from .engine import Autopilot, ReadWaiting, generate_decision
@@ -34,6 +34,7 @@ from .models import (
     share_prompt,
     support_prompt,
 )
+from .share_context import prepare_group_shares
 from .sharing import VideoSharer
 from .state import StateStore
 from .webui import local_time, record_row, share_outcome
@@ -169,11 +170,31 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
 
     @HookHandler("maisaka.planner.before_request", mode=HookMode.BLOCKING)
     async def track_history_turn(self, **kwargs: Any) -> Dict[str, Any]:
-        if self.config.plugin.enabled:
-            session = str(kwargs.get("session_id") or "")
-            self._history_handoff.observe(session, kwargs.get("items"))
-            turn = self._history_handoff.turns.get(session)
-            self.ctx.logger.debug("B站历史交接：规划绑定 session=%s anchor=%s", session, turn.anchor if turn else "无")
+        if not self.config.plugin.enabled:
+            return {"action": "continue"}
+        session = str(kwargs.get("session_id") or "")
+        items = kwargs.get("items")
+        group = self.sharer.group_for_session(session) if self.sharer else ""
+        uid = self.client.uid if self.client else ""
+        updated, shares = items, {}
+        if group and uid and self.engine and isinstance(items, list):
+            try:
+                updated, shares = await self._run_store_with_timeout(
+                    prepare_group_shares, self.engine.store, uid, group, session, items,
+                    self.engine.clock(), self.config.browse.timezone, timeout=0.5,
+                )
+            except (sqlite3.Error, asyncio.TimeoutError) as exc:
+                self.ctx.logger.warning("B站群分享上下文读取失败：%s", type(exc).__name__)
+            if (not self.config.plugin.enabled or not self.client or self.client.uid != uid
+                    or not self.sharer or self.sharer.group_for_session(session) != group):
+                return {"action": "continue"}
+        self._history_handoff.observe(session, updated)
+        turn = self._history_handoff.turns.get(session)
+        if turn:
+            turn.share_prompts = shares
+        self.ctx.logger.debug("B站历史交接：规划绑定 session=%s anchor=%s", session, turn.anchor if turn else "无")
+        if updated != items:
+            return {"action": "continue", "modified_kwargs": {**kwargs, "items": updated}}
         return {"action": "continue"}
 
     @HookHandler("maisaka.replyer.before_request", mode=HookMode.BLOCKING, order=HookOrder.LATE)
@@ -202,17 +223,26 @@ class BilibiliAutopilotPlugin(MaiBotPlugin):
                 self._history_handoff.remember(session, token, uid, result)
                 prompt = self._history_handoff.prompt(session, message_id, uid, match_text=match_text)
                 self.ctx.logger.info("B站历史交接：回复前已刷新本地记录 records=%s", len(result["records"]))
-        if not prompt:
-            turn = self._history_handoff.turns.get(session)
+        # Replyer 可能从消息库重建历史，QQ JSON 不会渲染成正文。直接交接当前回复目标的分享事实。
+        turn = self._history_handoff.turns.get(session)
+        group = self.sharer.group_for_session(session) if self.sharer else ""
+        share_prompt = ""
+        if group and turn and (message_id or self._history_handoff.matches(turn, "", match_text)):
+            target = reply_message_key(message_id) if message_id else turn.anchor
+            share_prompt = turn.share_prompts.get((self.client.uid, group, target), "")
+        if not prompt and not share_prompt:
             self.ctx.logger.debug(
                 "B站历史交接：回复未匹配 session=%s target=%s anchor=%s cached=%s",
                 session, kwargs.get("reply_message_id"), turn.anchor if turn else "无", bool(turn and turn.prompt),
             )
             return {"action": "continue"}
         extra = str(kwargs.get("extra_prompt") or "")
-        if prompt not in extra:
+        if prompt and prompt not in extra:
             kwargs["extra_prompt"] = extra + prompt
             self.ctx.logger.info("B站活动查询事实已交给回复模型（当前会话与目标消息匹配）")
+        if share_prompt and share_prompt not in extra:
+            kwargs["extra_prompt"] = str(kwargs.get("extra_prompt") or "") + share_prompt
+            self.ctx.logger.debug("B站群分享已交给回复模型（本群消息匹配）")
         return {"action": "continue", "modified_kwargs": kwargs}
 
     @Tool(

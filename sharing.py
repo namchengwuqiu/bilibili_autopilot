@@ -83,8 +83,16 @@ class VideoSharer:
         self.remember_card = remember_card
         self.compose_card = compose_card
         self.read_card = read_card
+        self._group_sessions: Dict[str, str] = {}
+
+    def group_for_session(self, session: str) -> str:
+        """只认加载配置或发送时已由宿主解析的唯一 QQ 群会话。"""
+        matches = [group for group in self.get_config().share.qq_group_ids
+                   if session and self._group_sessions.get(group) == session]
+        return matches[0] if len(matches) == 1 else ""
 
     async def resolve(self, group_id: str) -> Dict[str, Any]:
+        self._group_sessions.pop(group_id, None)
         streams = await asyncio.wait_for(self.chat.get_group_streams(platform="qq"), timeout=10)
         # SDK 已将 Host 的 {success, streams} 响应解包为列表。
         if not isinstance(streams, list):
@@ -95,9 +103,12 @@ class VideoSharer:
                    and s.get("chat_type") == "group" and s.get("session_id") and s.get("account_id")}
         if len(matches) != 1:
             raise ValueError("未找到唯一的真实群会话，请确认麦麦已加入该群并在群内接收过消息")
-        return next(iter(matches.values()))
+        stream = next(iter(matches.values()))
+        self._group_sessions[group_id] = stream["session_id"]
+        return stream
 
     async def targets_summary(self) -> str:
+        self._group_sessions.clear()
         targets = tuple(self.get_config().share.qq_group_ids)
         if not targets:
             return "未配置群号，不分享"

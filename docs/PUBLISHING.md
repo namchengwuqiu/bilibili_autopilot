@@ -7,21 +7,21 @@
 - 公开仓库：`https://github.com/namchengwuqiu/bilibili_autopilot`。如果采用其他地址，请同步修改清单、README 和市场登记文案。
 - 作者：sakura桜花（`namchengwuqiu`）。
 - 插件 ID：`local.bilibili-autopilot`，保持不变。修改 ID 会改变配置、账号数据目录及 WebUI 路由。
-- 首个市场准备版本为 `0.6.0`，当前版本为 `0.9.4`。配置格式版本 `plugin.config_version=0.3.0` 与发行版本用途不同，无需随每次发版修改。
+- 首个市场准备版本为 `0.6.0`，当前版本为 `0.9.5`。配置格式版本 `plugin.config_version=0.3.0` 与发行版本用途不同，无需随每次发版修改。
 
 ## 首次发布
 
 1. 在公开仓库默认分支的根目录提交源码和资源，确保 `_manifest.json`、`plugin.py`、`README.md`、`LICENSE` 都位于根目录。
-2. 运行 `python scripts/validate_release.py --tag v0.9.4`。在安装 `requirements.txt` 所列依赖后，运行 `python scripts/run_tests.py`。
+2. 运行 `python scripts/validate_release.py --tag v0.9.5`。在安装 `requirements.txt` 所列依赖后，运行 `python scripts/run_tests.py`。
 3. 确认源码仓库不包含 `config.toml`、`config_back/`、登录凭据、二维码、数据库及运行数据。默认示例仅使用 `config.example.toml`。
-4. 创建并推送 `v0.9.4` Tag，GitHub Actions 将执行发布检查和模拟测试，随后创建正式 GitHub Release，并附加插件 ZIP 与 SHA256 文件。
+4. 创建并推送 `v0.9.5` Tag，GitHub Actions 将执行发布检查和模拟测试，随后创建正式 GitHub Release，并附加插件 ZIP 与 SHA256 文件。
 5. 确认 Release 已公开发布，随后按 [市场登记文案](MARKETPLACE_SUBMISSION.md) 在插件中心创建新增插件 Issue。
 6. 等待市场验证、同步及审核收录。只有仓库代码或 Tag 不满足首次登记要求，草稿 Release 也不满足要求。
 
 手动生成用于检查的发布附件：
 
 ```sh
-python scripts/validate_release.py --tag v0.9.4 \
+python scripts/validate_release.py --tag v0.9.5 \
   --archive dist/bilibili-autopilot.zip --notes dist/release-notes.md
 ```
 
@@ -204,3 +204,11 @@ Docker 中运行 293 项隔离测试，291 项通过、2 项按环境条件跳�
 - 在隔离目录运行测试，核对 6 小时边界、额度拦截、关闭跟踪、重启、旧复查结果延迟返回、核对超时及未知发送结果。
 - 在管理页检查「待试发一条」和「试发待核对」。两次核对均通过时应解除保护。未通过时，下次试发机会从第二次核对完成后计算，仍受活动时段限制。例如 17:28 核对未通过，23:28 满 6 小时，默认活动时段下最早次日 09:00 再试。
 - 发布后核对远端标签和主分支提交，下载公开 ZIP 与 SHA256 文件，校验摘要及包内文件，确保未包含本地配置、凭据和数据库。
+
+## 0.9.5 升级与验证
+
+等待正在发送的评论、回复和群分享结束后再更新插件。保留 `config.toml`、登录凭据和最新状态库。配置格式仍为 `0.3.0`，无需重新登录或补发历史卡片。已开启自动发布的账号沿用原有展示保护进度。
+
+- 运行 `python scripts/run_tests.py`。`tests/test_share_context.py` 覆盖引用旧卡片、引用感想、直接追问、无关话题、账号切换和跨群隔离。测试使用临时数据库，不向真实群聊发送消息。
+- 检查发布包根目录包含 `share_context.py`。发布后核对主分支与标签指向同一提交，下载 ZIP 和 SHA256 文件并核验内容。
+- 核对群聊行为时可参考[群友追问分享的视频](OPTIMIZATION.md#群友追问分享的视频)。补充上下文不改变麦麦原有的回复时机。
